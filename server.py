@@ -1,32 +1,119 @@
 from __future__ import annotations
 
+import argparse
+import hmac
 import json
 import mimetypes
+import os
 import re
 import subprocess
 import sys
 import threading
 import uuid
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import shutil
-from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from cortes import __version__
 from cortes.config import RenderConfig
 from cortes.models import VideoJob
+from cortes.paths import get_paths
 from cortes.pipeline.runner import JobError, run_job
-from cortes.utils.deps import check_all, check_optional, missing_required
+from cortes.utils.deps import check_all, check_optional, missing_required, quick_engine_status
+from cortes.utils.engines import ensure_managed_path
 
 ROOT = Path(__file__).resolve().parent
-FRONTEND_DIR = ROOT / "frontend"
-OUTPUT_DIR = ROOT / "output"
-ASSETS_MUSICAS_DIR = ROOT / "assets" / "musicas"
-JOBS_DIR = ROOT / "jobs"
+_paths = get_paths()
+FRONTEND_DIR = _paths.frontend_dir
+DATA_DIR = _paths.data_dir
+OUTPUT_DIR = _paths.output_dir
+ASSETS_MUSICAS_DIR = _paths.bgm_dir
+JOBS_DIR = _paths.jobs_dir
 HOST = "127.0.0.1"
 PORT = 8000
 MAX_GEMINI_CHARS = 200_000
+
+
+def _refresh_paths(data_dir: str | None = None, frontend_dir: str | None = None) -> None:
+    """Reconfigura diretorios em tempo de execucao (--data-dir / testes)."""
+    global _paths, FRONTEND_DIR, DATA_DIR, OUTPUT_DIR, ASSETS_MUSICAS_DIR, JOBS_DIR
+    if data_dir:
+        os.environ["CORTES_DATA_DIR"] = str(Path(data_dir).expanduser())
+    if frontend_dir:
+        os.environ["CORTES_FRONTEND_DIR"] = str(Path(frontend_dir).expanduser())
+    _paths = get_paths()
+    override_frontend = os.environ.get("CORTES_FRONTEND_DIR", "").strip()
+    FRONTEND_DIR = Path(override_frontend).expanduser() if override_frontend else _paths.frontend_dir
+    DATA_DIR = _paths.data_dir
+    OUTPUT_DIR = _paths.output_dir
+    ASSETS_MUSICAS_DIR = _paths.bgm_dir
+    JOBS_DIR = _paths.jobs_dir
+
+
+def _is_allowed_origin(origin: str, port: int | None = None) -> bool:
+    if not origin:
+        return False
+    try:
+        parsed = urlparse(origin)
+    except Exception:
+        return False
+    if parsed.scheme != "http":
+        return False
+    if parsed.hostname not in {"127.0.0.1", "localhost"}:
+        return False
+    allowed_port = port or PORT
+    try:
+        return int(parsed.port or 80) == int(allowed_port)
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_busy() -> bool:
+    with _job_lock:
+        return any(j.get("status") == "running" for j in _jobs.values())
+
+
+def _active_job() -> dict | None:
+    with _job_lock:
+        running = [dict(j) for j in _jobs.values() if j.get("status") == "running"]
+    if not running:
+        return None
+    job = max(running, key=lambda j: (str(j.get("started_at") or ""), str(j.get("job_id") or "")))
+    return _job_public(job)
+
+
+def _health_payload(details: bool = False) -> dict:
+    quick = quick_engine_status()
+    required_ok = all(quick.get(k, False) for k in ("ffmpeg", "ffprobe", "yt-dlp"))
+    payload = {
+        "ok": True,
+        "service": "cortes-turbo",
+        "name": "CortesTURBO",
+        "version": __version__,
+        "pid": os.getpid(),
+        "busy": _is_busy(),
+        "data_dir": str(DATA_DIR),
+        "ready": required_ok,
+        "engines": quick,
+    }
+    if details:
+        statuses = check_all()
+        optional = check_optional()
+        payload["details"] = {
+            "required": [
+                {"name": s.name, "ok": s.ok, "path": s.path or "", "version": s.version, "error": s.error}
+                for s in statuses
+            ],
+            "optional": [
+                {"name": s.name, "ok": s.ok, "path": s.path or "", "version": s.version, "error": s.error}
+                for s in optional
+            ],
+            "missing": [s.name for s in missing_required(statuses)],
+        }
+    return payload
 
 _job_lock = threading.Lock()
 _jobs: dict[str, dict] = {}
@@ -36,12 +123,16 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict) 
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     origin = handler.headers.get("Origin", "")
-    if origin in {"http://127.0.0.1:8000", "http://localhost:8000"}:
+    try:
+        request_port = handler.server.server_address[1]
+    except Exception:
+        request_port = PORT
+    if _is_allowed_origin(origin, request_port):
         handler.send_header("Access-Control-Allow-Origin", origin)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
     handler.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-    handler.send_header("Access-Control-Allow-Headers", "Content-Type")
+    handler.send_header("Access-Control-Allow-Headers", "Content-Type, X-Cortes-Token")
     handler.end_headers()
     handler.wfile.write(body)
 
@@ -129,12 +220,28 @@ def _validate_common_payload(data: dict, *, require_gemini: bool) -> dict:
         raise ValueError("only deve ser all, long ou short.")
 
     cfg = RenderConfig()
+    from cortes.config import apply_render_profile, SUPPORTED_PROFILES
+    profile = str(data.get("profile") or cfg.profile).strip().lower() or cfg.profile
+    if profile not in SUPPORTED_PROFILES:
+        raise ValueError("profile deve ser quality, balanced, turbo ou custom.")
+    auto_hw = bool(data.get("auto_hw"))
+    apply_render_profile(cfg, profile, auto_hw=auto_hw)
     cfg.margin_before = _safe_float(data.get("margin_before"), cfg.margin_before, 0.0, 10.0, "margin_before")
     cfg.margin_after = _safe_float(data.get("margin_after"), cfg.margin_after, 0.0, 10.0, "margin_after")
     mode = str(data.get("mode") or cfg.mode).strip().lower()
     if mode not in {"accurate", "fast"}:
         raise ValueError("mode deve ser accurate ou fast.")
     cfg.mode = mode
+    # Optional explicit overrides
+    if data.get("video_encoder"):
+        cfg.video_encoder = str(data.get("video_encoder"))
+        cfg.profile = "custom"
+    if data.get("video_preset"):
+        cfg.video_preset = str(data.get("video_preset"))
+        cfg.profile = "custom"
+    if data.get("video_crf") is not None and data.get("video_crf") != "":
+        cfg.video_crf = _safe_int(data.get("video_crf"), cfg.video_crf, 0, 51, "video_crf")
+        cfg.profile = "custom" 
 
     short_crop = str(data.get("short_crop") or cfg.short_crop).strip().lower()
     if short_crop not in {"center", "left", "right", "custom", "smart"}:
@@ -205,7 +312,7 @@ def _safe_manifest_path(manifest_value: str) -> Path:
         raise ValueError("manifest é obrigatório.")
     p = Path(manifest_value)
     if not p.is_absolute():
-        p = (ROOT / p).resolve()
+        p = (DATA_DIR / p).resolve()
     else:
         p = p.resolve()
     try:
@@ -230,6 +337,11 @@ def _job_public(job: dict) -> dict:
         "errors": job.get("errors", []),
         "warnings": job.get("warnings", []),
         "error": job.get("error", ""),
+        "phase": job.get("phase", ""),
+        "started_at": job.get("started_at", ""),
+        "elapsed_sec": job.get("elapsed_sec", 0),
+        "eta_sec": job.get("eta_sec", None),
+        "current_clip": job.get("current_clip", ""),
     }
 
 
@@ -240,22 +352,51 @@ def _start_job(target, *args) -> str:
             if j.get("status") == "running":
                 raise RuntimeError("RUNNING")
         job_id = uuid.uuid4().hex[:12]
-        _jobs[job_id] = {"job_id": job_id, "status": "running", "manifest": "", "layout": "", "processed": 0, "skipped": 0, "failed": 0, "total": 0, "errors": [], "warnings": [], "error": ""}
+        _jobs[job_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "manifest": "",
+            "layout": "",
+            "processed": 0,
+            "skipped": 0,
+            "failed": 0,
+            "total": 0,
+            "errors": [],
+            "warnings": [],
+            "error": "",
+            "phase": "starting",
+            "started_at": now_iso(),
+            "elapsed_sec": 0.0,
+            "eta_sec": None,
+            "current_clip": "",
+        }
     clear_cancel()
+
+    def progress_cb(update: dict) -> None:
+        with _job_lock:
+            job = _jobs.get(job_id)
+            if not job or job.get("status") != "running":
+                return
+            for k in ["phase", "started_at", "elapsed_sec", "eta_sec", "current_clip", "processed", "skipped", "failed", "total", "manifest", "layout"]:
+                if k in update and update[k] is not None:
+                    job[k] = update[k]
+            _jobs[job_id] = job
 
     def worker():
         try:
-            result = target(*args)
+            result = target(*args, progress_cb=progress_cb)
             with _job_lock:
                 job = _jobs.get(job_id, {})
                 if job.get("status") == "cancelled":
                     return
                 if isinstance(result, dict) and result.get("cancelled"):
-                    job.update({"status": "cancelled", "error": "Cancelado pelo usuário."})
+                    job.update({"status": "cancelled", "phase": "cancelled", "eta_sec": 0.0})
+                    if not job.get("error"):
+                        job["error"] = "Cancelado pelo usuário."
                 else:
-                    job.update({"status": "done"})
+                    job.update({"status": "done", "phase": "done", "eta_sec": 0.0})
                 if isinstance(result, dict):
-                    for k in ["manifest", "layout", "processed", "skipped", "failed", "total", "errors", "warnings"]:
+                    for k in ["manifest", "layout", "processed", "skipped", "failed", "total", "errors", "warnings", "phase", "started_at", "elapsed_sec", "eta_sec", "current_clip"]:
                         if k in result:
                             job[k] = result[k]
                 _jobs[job_id] = job
@@ -267,7 +408,7 @@ def _start_job(target, *args) -> str:
                 job = _jobs.get(job_id, {})
                 if job.get("status") == "cancelled":
                     return
-                job.update({"status": "failed", "error": msg[:1000]})
+                job.update({"status": "failed", "error": msg[:1000], "phase": "failed", "eta_sec": None})
                 _jobs[job_id] = job
 
     t = threading.Thread(target=worker, daemon=True, name=f"cortes-job-{job_id}")
@@ -275,7 +416,7 @@ def _start_job(target, *args) -> str:
     return job_id
 
 
-def _run_job_payload(data: dict, dry_run: bool) -> dict:
+def _run_job_payload(data: dict, dry_run: bool, progress_cb=None) -> dict:
     parsed = _validate_common_payload(data, require_gemini=True)
     job = VideoJob(
         url=parsed["url"],
@@ -283,7 +424,7 @@ def _run_job_payload(data: dict, dry_run: bool) -> dict:
         source_file=parsed["source_file"],
         only=parsed["only"],
     )
-    return run_job(job, output_base=OUTPUT_DIR, config=parsed["config"], dry_run=dry_run, force=parsed["force"], verbose=False)
+    return run_job(job, output_base=OUTPUT_DIR, config=parsed["config"], dry_run=dry_run, force=parsed["force"], verbose=False, progress_cb=progress_cb)
 
 
 def _clips_payload(result: dict) -> list[dict]:
@@ -316,17 +457,17 @@ def now_iso() -> str:
 
 def _is_under_root(p: Path) -> bool:
     try:
-        p.resolve().relative_to(ROOT.resolve())
+        p.resolve().relative_to(DATA_DIR.resolve())
         return True
     except Exception:
         return False
 
 
 def _safe_delete_path(p: Path) -> bool:
-    # Only delete files/dirs inside project output root
+    # Only delete files/dirs inside output root
     try:
         rp = p.resolve()
-        rp.relative_to((ROOT / "output").resolve())
+        rp.relative_to(OUTPUT_DIR.resolve())
     except Exception:
         return False
     if not rp.exists():
@@ -344,7 +485,7 @@ def _files_for_manifest(manifest_path: Path) -> list[dict]:
     items: list[dict] = []
     def rel_url(p: Path) -> str:
         try:
-            rp = p.resolve().relative_to(ROOT.resolve())
+            rp = p.resolve().relative_to(DATA_DIR.resolve())
         except Exception:
             return ""
         return "/" + rp.as_posix()
@@ -363,6 +504,16 @@ def _files_for_manifest(manifest_path: Path) -> list[dict]:
         publish_video = Path(str(publish.get("video") or "")) if publish.get("video") else None
         publish_thumb = Path(str(publish.get("thumb_base.png") or "")) if publish.get("thumb_base.png") else None
         publish_prompt = Path(str(publish.get("thumb_prompt.txt") or "")) if publish.get("thumb_prompt.txt") else None
+        meta_path = clip_dir / "metadata.json"
+        youtube_copy = None
+        if meta_path.exists():
+            try:
+                meta_json = json.loads(meta_path.read_text(encoding="utf-8"))
+                y = meta_json.get("youtube")
+                if isinstance(y, dict) and (y.get("title") or y.get("description")):
+                    youtube_copy = y
+            except Exception:
+                youtube_copy = None
         items.append({
             "clip_id": clip_id,
             "category": entry.get("category", ""),
@@ -376,11 +527,13 @@ def _files_for_manifest(manifest_path: Path) -> list[dict]:
             "publish_path": str(publish_video) if publish_video and publish_video.exists() else "",
             "publish_url": rel_url(publish_video) if publish_video and publish_video.exists() else "",
             "publish_dir": str((publish_video.parent) if publish_video and publish_video.exists() else (manifest_path.parent / "_publicar")),
+            "metadata_path": str(meta_path),
+            "youtube": youtube_copy,
         })
     items.sort(key=lambda x: (str(x.get("category")), str(x.get("clip_id"))))
     return items
 class Handler(BaseHTTPRequestHandler):
-    server_version = "CortesTURBO/0.5b"
+    server_version = f"CortesTURBO/{__version__}"
 
     def log_message(self, fmt: str, *args) -> None:  # quieter
         msg = fmt % args
@@ -391,10 +544,14 @@ class Handler(BaseHTTPRequestHandler):
     def _send_cors_preflight(self) -> None:
         self.send_response(204)
         origin = self.headers.get("Origin", "")
-        if origin in {"http://127.0.0.1:8000", "http://localhost:8000"}:
+        try:
+            request_port = self.server.server_address[1]
+        except Exception:
+            request_port = PORT
+        if _is_allowed_origin(origin, request_port):
             self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Cortes-Token")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -420,18 +577,30 @@ class Handler(BaseHTTPRequestHandler):
         path = unquote(parsed.path or "/")
         qs = parse_qs(parsed.query or "")
 
+        if path == "/health":
+            details = qs.get("details", ["0"])[0] in {"1", "true", "yes"}
+            return _json_response(self, 200, _health_payload(details=details))
+
         if path == "/api/check":
             statuses = check_all()
             optional = check_optional()
             missing = [s.name for s in missing_required(statuses)]
             by = {s.name: s.ok for s in statuses}
             return _json_response(self, 200, {
+                "ok": True,
+                "version": __version__,
                 "ffmpeg": bool(by.get("ffmpeg")),
                 "ffprobe": bool(by.get("ffprobe")),
                 "ytdlp": bool(by.get("yt-dlp")),
                 "missing": missing,
+                "required": [{"name": s.name, "ok": s.ok, "path": s.path or "", "version": s.version, "error": s.error} for s in statuses],
                 "optional": [{"name": s.name, "ok": s.ok, "version": s.version, "error": s.error} for s in optional],
+                "gemini_api_key": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
             })
+
+        if path == "/api/jobs/active":
+            job = _active_job()
+            return _json_response(self, 200, {"busy": job is not None, "job": job})
 
         if path == "/api/bgm":
             return _json_response(self, 200, {"tracks": _list_bgm_tracks()})
@@ -468,11 +637,30 @@ class Handler(BaseHTTPRequestHandler):
                         total = len(clips)
                         done = sum(1 for c in clips.values() if isinstance(c, dict) and c.get("status") == "done")
                         failed = sum(1 for c in clips.values() if isinstance(c, dict) and c.get("status") == "failed")
+                        skipped = sum(1 for c in clips.values() if isinstance(c, dict) and c.get("status") == "skipped")
                         running = sum(1 for c in clips.values() if isinstance(c, dict) and c.get("status") == "running")
-                        payload["total"] = total
-                        payload["processed"] = done
-                        payload["failed"] = failed
-                        payload["running"] = running
+                        # Use manifest counts as fallback/sanity when in-memory is missing.
+                        if not payload.get("total"):
+                            payload["total"] = total
+                        if payload.get("processed", 0) == 0 and done:
+                            payload["processed"] = done
+                        if payload.get("failed", 0) == 0 and failed:
+                            payload["failed"] = failed
+                        if payload.get("skipped", 0) == 0 and skipped:
+                            payload["skipped"] = skipped
+                        payload["running_clips"] = running
+                        # If job is running but has no ETA yet, keep phase sensible.
+                        if payload.get("status") == "running" and not payload.get("phase"):
+                            payload["phase"] = "rendering" if (done + failed + skipped) > 0 else "starting"
+                except Exception:
+                    pass
+            # Fresh elapsed time for running jobs (frontend also ticks locally).
+            if payload.get("status") == "running" and payload.get("started_at"):
+                try:
+                    from datetime import datetime, timezone as _tz
+                    s = str(payload["started_at"]).replace("Z", "+00:00")
+                    dt = datetime.fromisoformat(s)
+                    payload["elapsed_sec"] = max(0.0, (datetime.now(_tz.utc) - dt.astimezone(_tz.utc)).total_seconds())
                 except Exception:
                     pass
             return _json_response(self, 200, payload)
@@ -542,6 +730,17 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return _error(self, 400, str(e))
 
+        if path == "/api/shutdown":
+            expected = os.environ.get("CORTES_CONTROL_TOKEN", "")
+            supplied = self.headers.get("X-Cortes-Token", "")
+            if expected and not hmac.compare_digest(expected, supplied):
+                return _error(self, 403, "Token de controle inválido.")
+            if _is_busy():
+                return _error(self, 409, "Há um job em execução. Aguarde ou cancele antes de encerrar.")
+            _json_response(self, 200, {"ok": True, "message": "Encerrando servidor."})
+            threading.Thread(target=self.server.shutdown, name="cortes-shutdown", daemon=True).start()
+            return
+
         if path == "/api/parse":
             try:
                 result = _run_job_payload(data, dry_run=True)
@@ -602,8 +801,8 @@ class Handler(BaseHTTPRequestHandler):
                 job.gemini_path = str(gemini_raw)
             if not job.url and not job.source_file and not job.gemini_path:
                 return _error(self, 400, "Manifest sem dados suficientes para retomar.")
-            def do_resume():
-                return run_job(job, output_base=manifest.parent.parent, config=cfg, dry_run=False, force=bool(data.get("force")), verbose=False, only_ids=only_ids, retry_failed=bool(data.get("retry_failed")), layout_root=manifest.parent)
+            def do_resume(progress_cb=None):
+                return run_job(job, output_base=manifest.parent.parent, config=cfg, dry_run=False, force=bool(data.get("force")), verbose=False, only_ids=only_ids, retry_failed=bool(data.get("retry_failed")), layout_root=manifest.parent, progress_cb=progress_cb)
             try:
                 job_id = _start_job(do_resume)
             except RuntimeError as e:
@@ -624,11 +823,114 @@ class Handler(BaseHTTPRequestHandler):
             if bool(data.get("force")):
                 cmd += ["--force"]
             try:
-                proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+                proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
             except subprocess.TimeoutExpired:
                 return _error(self, 500, "Timeout ao gerar thumbnails (10 min).")
             out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
             return _json_response(self, 200, {"ok": proc.returncode == 0, "output": out[-8000:], "error": "" if proc.returncode == 0 else out[-2000:]})
+
+        if path == "/api/ai-enrich":
+            try:
+                manifest = _safe_manifest_path(str((data or {}).get("manifest") or ""))
+            except ValueError as e:
+                return _error(self, 400, str(e))
+            cmd = [sys.executable, "-m", "cortes", "enrich", "--manifest", str(manifest)]
+            only = str((data or {}).get("only") or "").strip()
+            if only:
+                cmd += ["--only", only]
+            if bool((data or {}).get("no_copy")):
+                cmd += ["--no-copy"]
+            if bool((data or {}).get("reuse_copy")):
+                cmd += ["--reuse-copy"]
+            for key, flag in (("text_model", "--text-model"), ("text_fallbacks", "--text-fallbacks")):
+                val = str((data or {}).get(key) or "").strip()
+                if val:
+                    cmd += [flag, val]
+            try:
+                proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
+            except subprocess.TimeoutExpired:
+                return _error(self, 500, "Timeout ao enriquecer com Gemini (60 min).")
+            out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            return _json_response(self, 200, {"ok": proc.returncode == 0, "output": out[-12000:], "error": "" if proc.returncode == 0 else out[-3000:]})
+
+        if path == "/api/youtube-copy":
+            manifest_raw = str((data or {}).get("manifest") or "").strip()
+            clip_id = str((data or {}).get("clip_id") or "").strip()
+            use_gemini = bool((data or {}).get("use_gemini"))
+            force = bool((data or {}).get("force"))
+            if not manifest_raw or not clip_id:
+                return _error(self, 400, "manifest e clip_id são obrigatórios.")
+            try:
+                manifest_path = _safe_manifest_path(manifest_raw)
+            except Exception as e:
+                return _error(self, 400, str(e))
+            try:
+                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:
+                return _error(self, 400, "manifest.json inválido.")
+            clips = manifest_data.get("clips", {}) or {}
+            entry = clips.get(clip_id)
+            if not isinstance(entry, dict):
+                return _error(self, 404, "Clip não encontrado no manifest.")
+            out = str(entry.get("output_path") or "")
+            if not out:
+                return _error(self, 400, "Clip sem output_path no manifest.")
+            clip_dir = Path(out).resolve().parent
+            try:
+                clip_dir.relative_to(OUTPUT_DIR.resolve())
+            except Exception:
+                return _error(self, 400, "Caminho do clipe fora de output/.")
+            meta_path = clip_dir / "metadata.json"
+            meta: dict = {}
+            if meta_path.exists():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except Exception:
+                    meta = {}
+            # enrich meta with manifest/video context for better copy generation
+            video = manifest_data.get("video") if isinstance(manifest_data.get("video"), dict) else {}
+            meta.setdefault("clip_id", clip_id)
+            meta.setdefault("title", entry.get("title", ""))
+            meta.setdefault("category", entry.get("category", ""))
+            meta.setdefault("hook", entry.get("hook", ""))
+            meta.setdefault("context", entry.get("context", ""))
+            meta.setdefault("video_url", manifest_data.get("url", ""))
+            meta.setdefault("source_title", video.get("title", ""))
+            meta.setdefault("channel", video.get("channel", ""))
+            meta.setdefault("video_id", video.get("video_id", ""))
+
+            try:
+                from cortes.outputs.copy_pack import build_youtube_copy, load_youtube_copy, save_youtube_copy_to_metadata_file, improve_with_gemini, youtube_manifest_summary
+                existing = load_youtube_copy(meta)
+                if existing and not force and not use_gemini:
+                    return _json_response(self, 200, {"ok": True, "clip_id": clip_id, "youtube": existing, "metadata_path": str(meta_path), "cached": True})
+
+                youtube_copy = build_youtube_copy(meta)
+                if use_gemini:
+                    base = existing if (existing and not force) else youtube_copy
+                    youtube_copy = improve_with_gemini(base, meta)
+
+                meta_saved = save_youtube_copy_to_metadata_file(meta_path, youtube_copy)
+                meta_saved["youtube_status"] = "done"
+                meta_saved["youtube_error"] = ""
+                meta_saved["youtube_updated_at"] = youtube_copy.get("generated_at") or now_iso()
+                tmp_meta = meta_path.with_suffix(".json.tmp")
+                tmp_meta.write_text(json.dumps(meta_saved, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp_meta.replace(meta_path)
+                # persist summary into manifest too
+                entry["youtube"] = youtube_manifest_summary(youtube_copy)
+                entry["youtube_status"] = "done"
+                entry["youtube_error"] = ""
+                clips[clip_id] = entry
+                manifest_data["clips"] = clips
+                manifest_data["updated_at"] = now_iso()
+                tmp = manifest_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(manifest_path)
+
+                return _json_response(self, 200, {"ok": True, "clip_id": clip_id, "youtube": youtube_copy, "metadata_path": str(meta_path), "cached": False})
+            except Exception as e:
+                return _error(self, 500, str(e))
 
         if path == "/api/cancel":
             from cortes.utils.subprocessx import terminate_current_process
@@ -649,16 +951,15 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 pth = Path(raw)
                 if not pth.is_absolute():
-                    pth = (ROOT / pth).resolve()
+                    pth = (DATA_DIR / pth).resolve()
                 else:
                     pth = pth.resolve()
-                pth.relative_to(ROOT.resolve())
+                pth.relative_to(DATA_DIR.resolve())
             except Exception:
                 return _error(self, 400, "Caminho inválido.")
             if not pth.exists():
                 return _error(self, 404, "Caminho não encontrado.")
             try:
-                import os
                 if os.name == "nt":
                     if pth.is_file():
                         subprocess.Popen(["explorer", "/select,", str(pth)])
@@ -746,23 +1047,47 @@ class Handler(BaseHTTPRequestHandler):
 
         return _error(self, 404, "Rota não encontrada.")
 
-def main() -> int:
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="server.py", description="Servidor local do CortesTURBO.")
+    parser.add_argument("--host", default=os.environ.get("CORTES_HOST", HOST))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("CORTES_PORT", str(PORT)) or PORT))
+    parser.add_argument("--data-dir", default="", help="Pasta de dados (default: Documentos\\CortesTURBO)")
+    parser.add_argument("--quiet", action="store_true", help="Não imprime status inicial")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    global HOST, PORT
+    args = _build_arg_parser().parse_args(argv)
+    if args.data_dir:
+        _refresh_paths(data_dir=args.data_dir)
+    ensure_managed_path()
+    HOST = str(args.host or HOST)
+    PORT = int(args.port or PORT)
+    _paths.ensure_data_dirs()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    statuses = check_all()
-    missing = [s.name for s in missing_required(statuses)]
-    print(f"CortesTURBO local em http://{HOST}:{PORT}")
-    for s in statuses:
-        mark = "OK" if s.ok else "FALTA"
-        print(f"- {s.name}: {mark}")
-    if missing:
-        print(f"Aviso: dependências faltando: {', '.join(missing)}")
-    print("Pressione Ctrl+C para parar.")
+    try:
+        server = ThreadingHTTPServer((HOST, PORT), Handler)
+    except OSError as e:
+        print(f"Não foi possível abrir {HOST}:{PORT}: {e}", file=sys.stderr)
+        return 1
+    if not args.quiet:
+        statuses = check_all()
+        missing = [s.name for s in missing_required(statuses)]
+        print(f"CortesTURBO v{__version__} local em http://{HOST}:{PORT}")
+        print(f"Dados: {DATA_DIR}")
+        for s in statuses:
+            mark = "OK" if s.ok else "FALTA"
+            print(f"- {s.name}: {mark}")
+        if missing:
+            print(f"Aviso: dependências faltando: {', '.join(missing)}")
+        print("Pressione Ctrl+C para parar.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nEncerrando servidor...")
+        if not args.quiet:
+            print("\nEncerrando servidor...")
     finally:
         server.server_close()
     return 0

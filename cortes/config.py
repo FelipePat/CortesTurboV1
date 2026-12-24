@@ -6,6 +6,7 @@ from dataclasses import dataclass
 @dataclass(slots=True)
 class RenderConfig:
     mode: str = "accurate"  # accurate|fast
+    profile: str = "quality"  # quality|balanced|turbo|custom
     margin_before: float = 1.5
     margin_after: float = 2.5
     video_encoder: str = "libx264"
@@ -65,8 +66,77 @@ class RenderConfig:
 DEFAULT_RENDER = RenderConfig()
 
 SUPPORTED_MODES = {"accurate", "fast"}
-SUPPORTED_CROPS = {"center", "left", "right", "custom"}
+SUPPORTED_PROFILES = {"quality", "balanced", "turbo", "custom"}
+SUPPORTED_CROPS = {"center", "left", "right", "custom", "smart"}
 LONG_MIN_WARN_SEC = 20
 LONG_MAX_WARN_SEC = 20 * 60
 SHORT_MIN_WARN_SEC = 10
 SHORT_MAX_WARN_SEC = 120
+
+# Base presets (CPU/libx264). HW encoders are selected by auto-detect when requested.
+PROFILE_PRESETS: dict[str, dict[str, object]] = {
+    "quality":  {"video_encoder": "libx264", "video_preset": "medium",   "video_crf": 18},
+    "balanced": {"video_encoder": "libx264", "video_preset": "veryfast", "video_crf": 20},
+    "turbo":    {"video_encoder": "libx264", "video_preset": "ultrafast","video_crf": 23},
+}
+
+_HW_ENCODER_CACHE: dict[str, list[str]] = {}
+
+
+def detect_hw_encoders() -> list[str]:
+    """Return available ffmpeg H.264 hardware encoders (best-effort, cached)."""
+    cached = _HW_ENCODER_CACHE.get("encoders")
+    if cached is not None:
+        return list(cached)
+    found: list[str] = []
+    try:
+        import subprocess
+
+        from .utils.engines import ffmpeg_exe
+
+        res = subprocess.run(
+            [ffmpeg_exe(), "-hide_banner", "-encoders"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if __import__("os").name == "nt" else 0,
+        )
+        out = (res.stdout or "") + "\n" + (res.stderr or "")
+        for enc in ("h264_nvenc", "h264_qsv", "h264_amf", "h264_videotoolbox"):
+            if enc in out:
+                found.append(enc)
+    except Exception:
+        found = []
+    _HW_ENCODER_CACHE["encoders"] = list(found)
+    return found
+
+
+def resolve_profile_encoder(preferred: str = "auto") -> str:
+    """Resolve 'auto' to best available H.264 encoder; otherwise return preferred."""
+    pref = (preferred or "auto").strip().lower()
+    if pref and pref != "auto":
+        return preferred
+    hw = detect_hw_encoders()
+    return hw[0] if hw else "libx264"
+
+
+def apply_render_profile(config: RenderConfig, profile: str | None = None, *, auto_hw: bool = False) -> RenderConfig:
+    """Apply a named profile to config. 'custom' keeps current encoder settings."""
+    name = (profile or config.profile or "quality").strip().lower()
+    if name not in SUPPORTED_PROFILES:
+        name = "quality"
+    config.profile = name
+    if name == "custom":
+        return config
+    preset = PROFILE_PRESETS.get(name)
+    if not preset:
+        return config
+    config.video_encoder = str(preset["video_encoder"])
+    config.video_preset = str(preset["video_preset"])
+    config.video_crf = int(preset["video_crf"])
+    if auto_hw:
+        hw = detect_hw_encoders()
+        if hw:
+            config.video_encoder = hw[0]
+            # keep preset/crf as hints; ffmpeg builder maps per-encoder
+            if "nvenc" in config.video_encoder:
+                config.video_preset = "p4" if name == "turbo" else ("p5" if name == "balanced" else "p6")
+    return config

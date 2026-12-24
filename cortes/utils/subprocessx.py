@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -86,6 +87,9 @@ def terminate_current_process() -> bool:
 
 
 def run_cmd(cmd: list[str], cwd: Path | None = None, timeout: int | None = None) -> CmdResult:
+    kwargs: dict = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -95,6 +99,7 @@ def run_cmd(cmd: list[str], cwd: Path | None = None, timeout: int | None = None)
         encoding="utf-8",
         errors="replace",
         shell=False,
+        **kwargs,
     )
     set_current_process(proc)
     try:

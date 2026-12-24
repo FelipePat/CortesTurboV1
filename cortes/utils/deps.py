@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import importlib.util
+import os
 import shutil
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
+from .engines import ffmpeg_exe, ffprobe_exe, yt_dlp_base_cmd, yt_dlp_exe
 from .subprocessx import run_cmd
 
 
@@ -25,10 +29,23 @@ def _version_line(text: str) -> str:
 
 
 def check_binary(name: str, version_args: list[str] | None = None) -> DepStatus:
-    path = shutil.which(name)
-    if not path:
-        return DepStatus(name=name, path=None, version="", ok=False, error=f"{name} não encontrado no PATH")
-    args = [name] + (version_args or ["-version"])
+    if name == "ffmpeg":
+        resolved = ffmpeg_exe()
+    elif name == "ffprobe":
+        resolved = ffprobe_exe()
+    else:
+        resolved = shutil.which(name) or name
+
+    path = resolved if os.path.isabs(resolved) else shutil.which(resolved)
+    if not path or not Path(path).exists():
+        return DepStatus(
+            name=name,
+            path=None,
+            version="",
+            ok=False,
+            error=f"{name} não encontrado nos motores gerenciados nem no PATH",
+        )
+    args = [resolved] + (version_args or ["-version"])
     try:
         res = run_cmd(args, timeout=30)
     except Exception as e:  # noqa: BLE001
@@ -41,24 +58,28 @@ def check_binary(name: str, version_args: list[str] | None = None) -> DepStatus:
 
 
 def check_yt_dlp() -> DepStatus:
-    # Prefer binary on PATH; fallback to python -m yt_dlp.
-    path = shutil.which("yt-dlp")
-    if path:
-        try:
-            res = run_cmd(["yt-dlp", "--version"], timeout=30)
-        except Exception as e:  # noqa: BLE001
-            return DepStatus(name="yt-dlp", path=path, version="", ok=False, error=str(e))
-        version = _version_line(res.stdout or res.stderr)
-        return DepStatus(name="yt-dlp", path=path, version=version, ok=res.returncode == 0, error="" if res.returncode == 0 else res.output)
-    # fallback
+    base = yt_dlp_base_cmd()
+    managed = yt_dlp_exe()
+    if managed is not None:
+        label = str(managed)
+    elif base[0] != sys.executable:
+        label = base[0]
+    else:
+        label = f"{sys.executable} -m yt_dlp"
     try:
-        res = run_cmd([sys.executable, "-m", "yt_dlp", "--version"], timeout=30)
+        res = run_cmd(base + ["--version"], timeout=30)
     except Exception as e:  # noqa: BLE001
         return DepStatus(name="yt-dlp", path=None, version="", ok=False, error=str(e))
+    version = _version_line(res.stdout or res.stderr)
     if res.returncode == 0:
-        version = _version_line(res.stdout or res.stderr)
-        return DepStatus(name="yt-dlp", path=f"{sys.executable} -m yt_dlp", version=version, ok=True)
-    return DepStatus(name="yt-dlp", path=None, version="", ok=False, error="yt-dlp não encontrado no PATH nem como módulo Python (yt_dlp)")
+        return DepStatus(name="yt-dlp", path=label, version=version, ok=True)
+    return DepStatus(
+        name="yt-dlp",
+        path=None,
+        version="",
+        ok=False,
+        error="yt-dlp não encontrado nos motores gerenciados, no PATH nem como módulo Python (yt_dlp)",
+    )
 
 
 def check_python_module(module: str, package_label: str | None = None) -> DepStatus:
@@ -74,46 +95,66 @@ def check_python_module(module: str, package_label: str | None = None) -> DepSta
 def check_faster_whisper() -> DepStatus:
     try:
         import faster_whisper  # type: ignore
+
         version = str(getattr(faster_whisper, "__version__", "")) or "instalado"
-        # compat check: av.open metadata_errors issue
         try:
             import av  # type: ignore
+
             av_version = str(getattr(av, "__version__", ""))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             return DepStatus(name="faster-whisper", path="faster_whisper", version=version, ok=False, error=f"PyAV indisponível: {e}")
         return DepStatus(name="faster-whisper", path="faster_whisper", version=f"{version} (av {av_version})", ok=True)
     except Exception as e:  # noqa: BLE001
-        return DepStatus(name="faster-whisper", path=None, version="", ok=False, error=f"não instalado ({e}). Instale: .\\.venv\\Scripts\\python.exe -m pip install faster-whisper \"av<14\"")
+        return DepStatus(
+            name="faster-whisper",
+            path=None,
+            version="",
+            ok=False,
+            error=f"não instalado ({e}). Instale: .\\.venv\\Scripts\\python.exe -m pip install faster-whisper \"av<14\"",
+        )
 
 
 def check_opencv() -> DepStatus:
     try:
         import cv2  # type: ignore
+
         ver = str(getattr(cv2, "__version__", ""))
-        # Haar cascade availability (fallback detector)
         cascade_ok = False
         try:
             cascade_path = getattr(getattr(cv2, "data", None), "haarcascades", "") + "haarcascade_frontalface_default.xml"
             cascade = cv2.CascadeClassifier(cascade_path)
             cascade_ok = bool(cascade_path) and not cascade.empty()
-        except Exception:
+        except Exception:  # noqa: BLE001
             cascade_ok = False
         note = " + haarcascade" if cascade_ok else " (sem haarcascade)"
         return DepStatus(name="opencv-python", path="cv2", version=ver + note, ok=True)
     except Exception as e:  # noqa: BLE001
-        return DepStatus(name="opencv-python", path=None, version="", ok=False, error=f"não instalado ({e}). Instale: .\\.venv\\Scripts\\python.exe -m pip install opencv-python")
+        return DepStatus(
+            name="opencv-python",
+            path=None,
+            version="",
+            ok=False,
+            error=f"não instalado ({e}). Instale: .\\.venv\\Scripts\\python.exe -m pip install opencv-python",
+        )
 
 
 def check_mediapipe() -> DepStatus:
     try:
         import mediapipe as mp  # type: ignore
+
         ver = str(getattr(mp, "__version__", "")) or "instalado"
         has_fd = hasattr(getattr(mp, "solutions", None), "face_detection")
         if not has_fd:
             return DepStatus(name="mediapipe", path="mediapipe", version=ver, ok=False, error="instalado, mas sem solutions.face_detection")
         return DepStatus(name="mediapipe", path="mediapipe", version=ver, ok=True)
     except Exception as e:  # noqa: BLE001
-        return DepStatus(name="mediapipe", path=None, version="", ok=False, error=f"não instalado ({e}). Instale: .\\.venv\\Scripts\\python.exe -m pip install mediapipe opencv-python")
+        return DepStatus(
+            name="mediapipe",
+            path=None,
+            version="",
+            ok=False,
+            error=f"não instalado ({e}). Instale: .\\.venv\\Scripts\\python.exe -m pip install mediapipe opencv-python",
+        )
 
 
 def check_all() -> list[DepStatus]:
@@ -134,3 +175,31 @@ def check_optional() -> list[DepStatus]:
 
 def missing_required(statuses: list[DepStatus]) -> list[DepStatus]:
     return [s for s in statuses if not s.ok]
+
+
+def _command_available(cmd0: str) -> bool:
+    try:
+        if os.path.isabs(cmd0):
+            return Path(cmd0).exists()
+    except OSError:
+        return False
+    return bool(shutil.which(cmd0))
+
+
+def quick_engine_status() -> dict[str, bool]:
+    """Checagem barata (sem executar processos), para /health."""
+    ff = ffmpeg_exe()
+    fp = ffprobe_exe()
+    yt = yt_dlp_exe()
+    yt_ok = False
+    if yt is not None and Path(yt).exists():
+        yt_ok = True
+    elif shutil.which("yt-dlp"):
+        yt_ok = True
+    elif importlib.util.find_spec("yt_dlp") is not None:
+        yt_ok = True
+    return {
+        "ffmpeg": _command_available(ff),
+        "ffprobe": _command_available(fp),
+        "yt-dlp": yt_ok,
+    }

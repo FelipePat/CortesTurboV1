@@ -1,0 +1,5 @@
+# Ferramentas usadas para gerar o lançador (PyInstaller) e rodar os testes.
+pyinstaller>=6.10
+pystray>=0.19.5
+Pillow>=10.0
+pytest>=8.0

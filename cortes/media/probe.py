@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..utils.engines import ffprobe_exe
 from ..utils.subprocessx import run_cmd
 
 
@@ -36,7 +37,7 @@ def _parse_fps(value: str) -> float:
 
 def probe_media(path: Path) -> MediaInfo:
     cmd = [
-        "ffprobe",
+        ffprobe_exe(),
         "-v",
         "error",
         "-show_entries",

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import RenderConfig
+from ..utils.engines import ffprobe_exe
 from ..utils.subprocessx import run_cmd
 
 
@@ -23,7 +24,7 @@ def _clamp(v: float, lo: float, hi: float) -> float:
 
 
 def _probe_size(video_path: Path) -> tuple[int, int, float]:
-    cmd = ["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1", str(video_path)]
+    cmd = [ffprobe_exe(), "-v", "error", "-show_entries", "stream=width,height", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1", str(video_path)]
     res = run_cmd(cmd, timeout=60)
     w = 1920
     h = 1080
@@ -40,6 +41,34 @@ def _probe_size(video_path: Path) -> tuple[int, int, float]:
             try: dur = float(line.split("=",1)[1])
             except Exception: pass
     return w, h, dur
+
+
+def _frame_time(cap, fps: float, start_sec: float, frame_idx: int) -> float:
+    # Prefer container timestamp when available; fall back to frame index.
+    try:
+        pos_ms = float(cap.get(__import__("cv2").CAP_PROP_POS_MSEC) or 0.0)
+    except Exception:
+        pos_ms = 0.0
+    if pos_ms > 0:
+        return pos_ms / 1000.0
+    fps_safe = fps if fps and fps > 0 else 30.0
+    return start_sec + (frame_idx / fps_safe)
+
+
+def _downscale_for_analysis(frame, max_width: int = 640):
+    """Return (frame_for_detection, scale_factor_to_original)."""
+    try:
+        import cv2  # type: ignore
+    except Exception:
+        return frame, 1.0
+    h, w = frame.shape[:2]
+    if w <= max_width or max_width <= 0:
+        return frame, 1.0
+    scale = max_width / float(w)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    return resized, scale
 
 
 def _detect_faces_mediapipe(video_path: Path, sample_fps: float, start_sec: float = 0.0, duration_sec: float = 0.0) -> list[FaceSample]:
@@ -66,36 +95,47 @@ def _detect_faces_mediapipe(video_path: Path, sample_fps: float, start_sec: floa
     with mp_fd.FaceDetection(model_selection=1, min_detection_confidence=0.5) as fd:
         idx = 0
         while True:
+            if idx % step != 0:
+                # P0.3: skip decode for non-sampled frames.
+                t_est = start_sec + (idx / (fps if fps and fps > 0 else 30.0))
+                if t_est > end_sec:
+                    break
+                if not cap.grab():
+                    break
+                idx += 1
+                continue
+
             ok, frame = cap.read()
             if not ok:
                 break
-            pos_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
-            t_abs = (pos_ms / 1000.0) if pos_ms and pos_ms > 0 else (start_sec + idx / fps)
+            t_abs = _frame_time(cap, fps, start_sec, idx)
             if t_abs < start_sec - 0.05:
                 idx += 1
                 continue
             if t_abs > end_sec:
                 break
-            if idx % step != 0:
-                idx += 1
-                continue
             t = max(0.0, t_abs - start_sec)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            det_frame, scale = _downscale_for_analysis(frame, max_width=640)
+            rgb = cv2.cvtColor(det_frame, cv2.COLOR_BGR2RGB)
             res = fd.process(rgb)
             best = None
             if res.detections:
-                ih, iw = frame.shape[:2]
+                ih, iw = det_frame.shape[:2]
                 for det in res.detections:
                     bb = det.location_data.relative_bounding_box
                     x = bb.xmin * iw
                     y = bb.ymin * ih
                     ww = bb.width * iw
                     hh = bb.height * ih
+                    # Scale back to original frame coordinates.
+                    inv = (1.0 / scale) if scale > 0 else 1.0
+                    x *= inv; y *= inv; ww *= inv; hh *= inv
+                    orig_h, orig_w = frame.shape[:2]
                     cx = x + ww / 2
                     cy = y + hh / 2
                     score = float(det.score[0]) if det.score else 0.5
-                    area = (ww * hh) / max(1.0, iw * ih)
-                    center_bias = 1.0 - (abs((cx / iw) - 0.5) * 0.3)
+                    area = (ww * hh) / max(1.0, orig_w * orig_h)
+                    center_bias = 1.0 - (abs((cx / max(1.0, orig_w)) - 0.5) * 0.3)
                     total = score * 0.6 + area * 2.0 + center_bias * 0.2
                     cand = FaceSample(t=t, cx=cx, cy=cy, w=ww, h=hh, score=total)
                     if best is None or cand.score > best.score:
@@ -132,29 +172,37 @@ def _detect_faces_opencv(video_path: Path, sample_fps: float, start_sec: float =
         cap.set(cv2.CAP_PROP_POS_MSEC, start_sec * 1000.0)
     idx = 0
     while True:
+        if idx % step != 0:
+            # P0.3: skip decode for non-sampled frames.
+            t_est = start_sec + (idx / (fps if fps and fps > 0 else 30.0))
+            if t_est > end_sec:
+                break
+            if not cap.grab():
+                break
+            idx += 1
+            continue
         ok, frame = cap.read()
         if not ok:
             break
-        pos_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
-        t_abs = (pos_ms / 1000.0) if pos_ms and pos_ms > 0 else (start_sec + idx / fps)
+        t_abs = _frame_time(cap, fps, start_sec, idx)
         if t_abs < start_sec - 0.05:
             idx += 1
             continue
         if t_abs > end_sec:
             break
-        if idx % step != 0:
-            idx += 1
-            continue
         t = max(0.0, t_abs - start_sec)
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60))
+        det_frame, scale = _downscale_for_analysis(frame, max_width=640)
+        gray = cv2.cvtColor(det_frame, cv2.COLOR_BGR2GRAY)
+        faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(40, 40))
         best = None
-        ih, iw = frame.shape[:2]
+        orig_h, orig_w = frame.shape[:2]
+        inv = (1.0 / scale) if scale > 0 else 1.0
         for (x, y, ww, hh) in faces:
+            x = x * inv; y = y * inv; ww = ww * inv; hh = hh * inv
             cx = x + ww / 2
             cy = y + hh / 2
-            area = (ww * hh) / max(1.0, iw * ih)
-            center_bias = 1.0 - (abs((cx / iw) - 0.5) * 0.3)
+            area = (ww * hh) / max(1.0, orig_w * orig_h)
+            center_bias = 1.0 - (abs((cx / max(1.0, orig_w)) - 0.5) * 0.3)
             total = area * 2.0 + center_bias * 0.2
             cand = FaceSample(t=t, cx=float(cx), cy=float(cy), w=float(ww), h=float(hh), score=float(total))
             if best is None or cand.score > best.score:
@@ -279,7 +327,7 @@ def plan_smart_crop(video_path: Path, config: RenderConfig, start_sec: float = 0
             "samples": 0,
             "x_expression": f"(in_w-{crop_w})/2",
             "y_expression": f"(in_h-{crop_h})/2",
-            "note": "Nenhum rosto detectado ou dependência indisponível; usando crop central.",
+            "note": "Nenhum rosto detectado ou depend?ncia indispon?vel; usando crop central.",
         }
 
     norm_points: list[tuple[float, float]] = []

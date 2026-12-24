@@ -7,6 +7,7 @@ from typing import Any
 
 from ..config import RenderConfig
 from ..models import Clip
+from ..utils.engines import ffmpeg_exe, ffprobe_exe
 from ..utils.fs import ensure_dir, file_size, write_text_atomic
 from ..utils.subprocessx import run_cmd
 
@@ -68,7 +69,7 @@ def _candidate_times(clip_duration: float, config: RenderConfig) -> list[float]:
 def _extract_frame(video_path: Path, time_sec: float, out_path: Path) -> tuple[bool, str]:
     ensure_dir(out_path.parent)
     cmd = [
-        "ffmpeg",
+        ffmpeg_exe(),
         "-hide_banner",
         "-loglevel",
         "error",
@@ -110,7 +111,7 @@ def _parse_signalstats(output: str) -> dict[str, float]:
 
 def _measure_brightness_ffmpeg(image_path: Path) -> tuple[float | None, str]:
     cmd = [
-        "ffmpeg",
+        ffmpeg_exe(),
         "-hide_banner",
         "-v",
         "info",
@@ -132,7 +133,7 @@ def _measure_brightness_ffmpeg(image_path: Path) -> tuple[float | None, str]:
 def _measure_sharpness_ffmpeg(image_path: Path) -> tuple[float | None, str]:
     # Proxy: apply sobel then measure average luminance of edges via signalstats.YAVG.
     cmd = [
-        "ffmpeg",
+        ffmpeg_exe(),
         "-hide_banner",
         "-v",
         "info",
@@ -238,22 +239,37 @@ def select_best_frame(candidates: list[FrameCandidate], config: RenderConfig) ->
     return best, method
 
 
+_CLIP_ID_RE = re.compile(r"(?i)\b(?:[SL]\d{1,4}|corte\s*\d{1,4}|clip\s*\d{1,4})\b\s*[-:.)\]]*\s*")
+
+
+def _sanitize_clip_text(text: str) -> str:
+    s = (text or "").strip()
+    s = _CLIP_ID_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip(" -:|\t")
+    return s
+
+
 def _suggest_short_text(title: str, hook: str) -> str:
-    base = (hook or title or "").strip()
+    base = _sanitize_clip_text((hook or title or "").strip())
     base = re.sub(r"[^\w\s?-?-]+", " ", base, flags=re.UNICODE)
     base = re.sub(r"[_-]+", " ", base)
     words = [w for w in base.split() if len(w) > 1]
-    stop = {"que", "para", "com", "uma", "uns", "umas", "dos", "das", "por", "isso", "essa", "esse", "este", "esta", "como", "mais", "menos", "muito", "sobre", "quando", "depois", "antes", "porque", "sobre", "the", "and"}
+    stop = {
+        "que", "para", "com", "uma", "uns", "umas", "dos", "das", "por", "isso", "essa", "esse", "este", "esta",
+        "como", "mais", "menos", "muito", "sobre", "quando", "depois", "antes", "porque", "the", "and", "dele",
+        "dela", "eles", "elas", "foi", "era", "ser", "tem", "tinha", "n?o", "nao", "sim", "aqui", "ali", "ainda",
+        "num", "numa", "nos", "nas", "ele", "ela", "voce", "voc?", "pra", "pro",
+    }
     punch = [w for w in words if w.lower() not in stop]
     pick = punch[:4] if punch else (words[:4] if words else ["MOMENTO", "CHAVE"])
     return " ".join(pick).upper()
 
 
 def _thumbnail_text_ideas(title: str, hook: str) -> list[str]:
-    base = (hook or title or "").strip()
+    base = _sanitize_clip_text((hook or title or "").strip())
     words = [w for w in re.sub(r"[^\w\s?-?-]+", " ", base, flags=re.UNICODE).split() if len(w) > 2]
     # simple, local heuristics (no API): create punchy variants
-    t = (title or "").strip()
+    t = _sanitize_clip_text((title or "").strip())
     ideas = []
     if t:
         ideas.append(_suggest_short_text(t, t))
@@ -266,7 +282,7 @@ def _thumbnail_text_ideas(title: str, hook: str) -> list[str]:
     out = []
     seen = set()
     for i in ideas:
-        k = i.strip().upper()
+        k = _sanitize_clip_text(i).strip().upper()
         if not k or k in seen:
             continue
         seen.add(k)
@@ -278,23 +294,24 @@ def build_thumbnail_prompt(*, clip: Clip, video_title: str, url: str, frame_file
     is_short = clip.category == "short"
     fmt = "9:16 (1080x1920)" if is_short else "16:9 (1280x720)"
     tipo = "Short vertical" if is_short else "Corte longo horizontal"
-    safe_hook = clip.hook or clip.context or clip.title
-    safe_context = clip.context or "(sem contexto adicional informado)"
-    ideas = _thumbnail_text_ideas(clip.title, safe_hook)
+    safe_title = _sanitize_clip_text(clip.title) or "Momento do v?deo"
+    safe_hook = _sanitize_clip_text(clip.hook) or safe_title
+    safe_context = _sanitize_clip_text(clip.context) or "(sem contexto adicional informado)"
+    ideas = _thumbnail_text_ideas(safe_title, safe_hook)
     suggestion = ideas[0]
 
     header = [
         "THUMBNAIL PREP (gerado automaticamente)",
         f"Tipo: {tipo}",
         f"Formato: {fmt}",
-        f"T?tulo do corte: {clip.title}",
+        f"T?tulo do corte: {safe_title}",
         f"Gancho/frase principal: {safe_hook}",
         f"Contexto: {safe_context}",
         f"V?deo fonte: {video_title}",
         f"URL: {url}",
         f"Frame base (anexar no Gemini): {frame_filename}",
         "",
-        "Ideias de texto curto (2-4 palavras, escolha 1):",
+        "Ideias de texto curto (2-4 palavras, escolha 1 ou melhore):",
         *[f"- {x}" for x in ideas],
         "",
         "PROMPT (copiar e colar no Gemini com a imagem anexada):",
@@ -302,21 +319,24 @@ def build_thumbnail_prompt(*, clip: Clip, video_title: str, url: str, frame_file
     ]
 
     prompt = (
-        f"Use a imagem anexada ({frame_filename}) como refer?ncia fiel do rosto, da express?o facial, da identidade da pessoa e do cen?rio real do v?deo. "
-        "N?o invente outra pessoa, n?o troque o rosto, n?o altere a identidade e n?o crie um personagem diferente. "
-        f"Crie uma thumbnail MUITO chamativa e profissional para YouTube no formato {fmt}, estilo {tipo.lower()}, com foco em alto CTR. "
-        f"Tema/t?tulo do corte: \"{clip.title}\". "
+        f"Use a imagem anexada ({frame_filename}) como REFER?NCIA FIEL da pessoa entrevistada. "
+        "Preserve 100% a identidade real: rosto, express?o, tom de pele, cabelo, idade, tra?os e propor??es. "
+        "N?O troque o rosto, N?O mude caracter?sticas f?sicas, N?O rejuvenes?a, N?O embeleze artificialmente e N?O crie outra pessoa/personagem. "
+        f"Crie uma thumbnail MUITO chamativa e profissional para YouTube no formato {fmt}, estilo {tipo.lower()}, com foco m?ximo em CTR no celular. "
+        f"Tema do corte: \"{safe_title}\". "
         f"Gancho principal: \"{safe_hook}\". "
         f"Contexto do trecho: \"{safe_context}\". "
-        "Objetivo visual: gerar curiosidade imediata e emo??o forte em 1 segundo (no celular). "
-        "Composi??o: close forte no rosto/express?o (surpresa, tens?o, indigna??o ou foco), olhar direcionado, fundo desfocado/simplificado, "
-        "contraste alto, ilumina??o dram?tica mas realista, cores vibrantes (sem ficar artificial), nitidez alta, recorte limpo. "
-        "Adicione profundidade e destaque no sujeito (leve brilho/contorno sutil), sem exagerar. "
-        "Adapte o enquadramento ao formato sem distorcer o rosto. "
-        "Reserve espa?o para TEXTO CURTO de 2 a 4 palavras, gigante, leg?vel no celular, com contraste m?ximo (ex.: branco/amarelo com contorno preto). "
-        f"Use uma destas ideias de texto (ou uma varia??o melhor): {', '.join(ideas)}. "
-        "Regras: sem texto longo, sem logos/marcas d'?gua inventadas, sem muitos elementos, sem poluir. "
-        "Se o tema permitir, use um elemento visual sutil de contexto no fundo (tecnologia/automobilismo/geopol?tica) sem tirar o foco do rosto."
+        "COMPOSI??O: close forte na pessoa entrevistada com emo??o clara (surpresa, choque, tens?o, indigna??o, alegria ou foco) que gere curiosidade imediata. "
+        "Al?m da pessoa, inclua um ELEMENTO VISUAL que remeta DIRETAMENTE ao assunto principal do corte "
+        "(ex.: se falar de carro, mostre o carro mencionado/cena de carro; se falar de dinheiro, dinheiro; se falar de jogo, elemento do jogo). "
+        "Pode usar montagem/ilus?o realista e exagero visual leve para chamar aten??o, sem perder realismo e sem alterar a identidade da pessoa. "
+        "Fundo simplificado/desfocado, alto contraste, cores vibrantes, ilumina??o dram?tica realista, imagem n?tida e recorte limpo. "
+        f"Adapte o enquadramento ao formato {fmt} sem distorcer o rosto. "
+        "TEXTO NA IMAGEM (obrigat?rio): escreva um t?tulo curto de 2 a 4 palavras, MUITO apelativo, que chame aten??o e contenha o ponto principal do assunto. "
+        "O texto deve ser gigante, leg?vel no celular, com contraste m?ximo (ex.: branco/amarelo com contorno preto grosso). "
+        "NUNCA inclua n?mero do corte, ID, c?digo, \"S002\", \"L001\" ou qualquer numera??o no texto da imagem. "
+        "REGRAS: sem texto longo, sem logos/marcas d'?gua inventadas, sem polui??o visual, sem muitos elementos, sem distorcer o rosto. "
+        f"Sugest?es de texto (use como base, pode melhorar): {', '.join(ideas)}."
     )
     return "\n".join(header) + prompt + "\n"
 
@@ -393,7 +413,7 @@ def prepare_thumbnail(
 
 def _probe_duration(video_path: Path) -> float:
     cmd = [
-        "ffprobe",
+        ffprobe_exe(),
         "-v",
         "error",
         "-show_entries",

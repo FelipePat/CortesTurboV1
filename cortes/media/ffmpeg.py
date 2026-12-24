@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..config import RenderConfig
+from ..utils.engines import ffmpeg_exe
 from ..utils.subprocessx import CmdResult, run_cmd
 from .bgm import build_bgm_audio_filter
 from .framing import build_short_video_filter
@@ -38,11 +39,15 @@ def _common_video_args(config: RenderConfig) -> list[str]:
     if enc == "libx264":
         args += ["-preset", config.video_preset, "-crf", str(config.video_crf), "-profile:v", "high", "-level", "4.2"]
     elif "nvenc" in enc:
-        args += ["-preset", "p5", "-cq", str(config.video_crf), "-b:v", "0"]
+        preset = str(config.video_preset)
+        if not preset.startswith("p"):
+            preset = "p5"
+        args += ["-preset", preset, "-cq", str(config.video_crf), "-b:v", "0"]
     elif "qsv" in enc:
         args += ["-global_quality", str(config.video_crf)]
     elif "amf" in enc:
-        args += ["-quality", "balanced"]
+        quality = "speed" if str(config.video_preset) in {"ultrafast", "veryfast", "fast", "p1", "p2", "p3", "p4"} else "balanced"
+        args += ["-quality", quality, "-rc", "cqp", "-qp_i", str(config.video_crf), "-qp_p", str(config.video_crf), "-qp_b", str(config.video_crf)]
     else:
         args += ["-crf", str(config.video_crf)]
     return args
@@ -66,7 +71,7 @@ def build_cut_command(
         raise ValueError("duration_sec deve ser > 0")
 
     cmd: list[str] = [
-        "ffmpeg",
+        ffmpeg_exe(),
         "-hide_banner",
         "-loglevel",
         "error",

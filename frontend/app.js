@@ -10,6 +10,82 @@
   let polling = false;
   let activeJob = false;
   let fileSignature = '';
+  let etaTickTimer = null;
+  let etaSnapshot = { etaSec: null, elapsedSec: 0, receivedAt: 0, phase: '', status: '' };
+  let geminiApiKeyAvailable = false;
+  const copyCache = new Map();
+  const copyInflight = new Set();
+
+  function fmtClock(totalSec) {
+    const sec = Math.max(0, Math.floor(Number(totalSec) || 0));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+    return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+  }
+
+  function phaseLabel(phase, status) {
+    if (status === 'done' || status === 'completed') return 'Concluído';
+    if (status === 'failed') return 'Falhou';
+    if (status === 'cancelled') return 'Cancelado';
+    switch (phase) {
+      case 'starting': return 'Iniciando';
+      case 'preparing': return 'Preparando';
+      case 'downloading': return 'Baixando fonte';
+      case 'rendering': return 'Renderizando';
+      case 'done': return 'Concluído';
+      case 'cancelled': return 'Cancelado';
+      case 'failed': return 'Falhou';
+      default: return status ? ('Job: ' + status) : 'Aguardando';
+    }
+  }
+
+  function stopEtaTick() { if (etaTickTimer) { clearInterval(etaTickTimer); etaTickTimer = null; } }
+
+  function renderEta() {
+    const etaEl = $('eta-text');
+    const elapsedEl = $('elapsed-text');
+    if (!etaEl || !elapsedEl) return;
+    const snap = etaSnapshot;
+    const ageSec = snap.receivedAt ? Math.max(0, (Date.now() - snap.receivedAt) / 1000) : 0;
+    const elapsed = (Number(snap.elapsedSec) || 0) + ageSec;
+    elapsedEl.textContent = 'Decorrido: ' + fmtClock(elapsed);
+
+    if (snap.status && ['done', 'completed'].includes(snap.status)) {
+      etaEl.textContent = 'ETA: concluído';
+      return;
+    }
+    if (snap.status === 'cancelled') { etaEl.textContent = 'ETA: cancelado'; return; }
+    if (snap.status === 'failed') { etaEl.textContent = 'ETA: falhou'; return; }
+
+    if (snap.phase === 'downloading') {
+      etaEl.textContent = 'ETA: baixando fonte...';
+      return;
+    }
+    if (snap.phase === 'starting' || snap.phase === 'preparing') {
+      etaEl.textContent = 'ETA: calculando...';
+      return;
+    }
+
+    if (snap.etaSec === null || snap.etaSec === undefined || snap.etaSec === '') {
+      if (snap.status === 'running' || snap.phase) {
+        etaEl.textContent = 'ETA: calculando...';
+      } else {
+        etaEl.textContent = 'ETA: --:--';
+      }
+      return;
+    }
+
+    const remaining = Math.max(0, Number(snap.etaSec) - ageSec);
+    etaEl.textContent = 'ETA restante: ' + fmtClock(remaining);
+  }
+
+  function startEtaTick() {
+    stopEtaTick();
+    renderEta();
+    etaTickTimer = setInterval(renderEta, 1000);
+  }
   const statuses = { pending: 'pending', running: 'running', done: 'done', failed: 'failed' };
 
   function notice(text, kind = '') {
@@ -29,7 +105,9 @@
     if (!response.ok) {
       let detail = '';
       try { const data = await response.json(); detail = typeof data.detail === 'string' ? data.detail : typeof data.error === 'string' ? data.error : ''; } catch (_) { /* HTTP status remains available. */ }
-      throw new Error(detail || 'O servidor retornou um erro (HTTP ' + response.status + ').');
+      const error = new Error(detail || 'O servidor retornou um erro (HTTP ' + response.status + ').');
+      error.status = response.status;
+      throw error;
     }
     try { return await response.json(); } catch (_) { throw new Error('O servidor retornou uma resposta inválida.'); }
   }
@@ -101,12 +179,161 @@
     const node = document.createElement('button'); node.type = 'button'; node.className = 'small-button'; node.textContent = text; node.disabled = disabled;
     if (action) node.addEventListener('click', action); return node;
   }
+  async function requestYoutubeCopy(item, opts) {
+    const options = opts || {};
+    if (!manifest || !item.clip_id) throw new Error('Manifest/clip não identificado para gerar copy.');
+    const key = String(manifest) + '::' + String(item.clip_id);
+    if (!options.force && !options.use_gemini && copyCache.has(key)) return copyCache.get(key);
+    if (copyInflight.has(key) && !options.force && !options.use_gemini) return null;
+    copyInflight.add(key);
+    try {
+      const data = await api('/api/youtube-copy', {
+        manifest: manifest,
+        clip_id: item.clip_id,
+        force: !!options.force,
+        use_gemini: !!options.use_gemini,
+      });
+      const y = (data && data.youtube) ? data.youtube : null;
+      if (y) {
+        copyCache.set(key, y);
+        item.youtube = y;
+      }
+      return y;
+    } finally {
+      copyInflight.delete(key);
+    }
+  }
+
+  function fillCopyBlock(block, youtube) {
+    if (!block) return;
+    const titleInput = block.querySelector('[data-copy-title]');
+    const descInput = block.querySelector('[data-copy-desc]');
+    const meta = block.querySelector('[data-copy-meta]');
+    if (titleInput) titleInput.value = (youtube && youtube.title) ? String(youtube.title) : '';
+    if (descInput) descInput.value = (youtube && youtube.description) ? String(youtube.description) : '';
+    if (meta) {
+      const src = youtube && youtube.source ? String(youtube.source) : 'local';
+      const when = youtube && youtube.generated_at ? String(youtube.generated_at) : '';
+      meta.textContent = youtube ? ('Copy: ' + src + (when ? ' • ' + when : '')) : 'Copy: não gerada';
+    }
+  }
+
+  function buildCopyBlock(item) {
+    const wrap = document.createElement('div');
+    wrap.className = 'copy-block';
+    wrap.style.marginTop = '10px';
+    wrap.style.borderTop = '1px solid #d7dacf';
+    wrap.style.paddingTop = '10px';
+
+    const labelTitle = document.createElement('label');
+    labelTitle.textContent = 'Título YouTube';
+    labelTitle.style.display = 'block';
+    labelTitle.style.fontSize = '10px';
+    labelTitle.style.marginBottom = '4px';
+    const titleInput = document.createElement('input');
+    titleInput.type = 'text';
+    titleInput.maxLength = 120;
+    titleInput.placeholder = 'Título sugerido...';
+    titleInput.setAttribute('data-copy-title', '1');
+    titleInput.style.width = '100%';
+    titleInput.style.marginBottom = '8px';
+
+    const labelDesc = document.createElement('label');
+    labelDesc.textContent = 'Descrição YouTube';
+    labelDesc.style.display = 'block';
+    labelDesc.style.fontSize = '10px';
+    labelDesc.style.marginBottom = '4px';
+    const descInput = document.createElement('textarea');
+    descInput.rows = 7;
+    descInput.placeholder = 'Descrição pronta...';
+    descInput.setAttribute('data-copy-desc', '1');
+    descInput.style.width = '100%';
+    descInput.style.marginBottom = '8px';
+
+    const meta = document.createElement('p');
+    meta.className = 'hint';
+    meta.setAttribute('data-copy-meta', '1');
+    meta.style.margin = '0 0 8px 0';
+    meta.textContent = 'Copy: não gerada';
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.flexWrap = 'wrap';
+    actions.style.gap = '6px';
+
+    const bCopyTitle = button('Copiar título', async () => {
+      const v = titleInput.value.trim();
+      if (!v) { notice('Sem título para copiar.', 'error'); return; }
+      try { await navigator.clipboard.writeText(v); notice('Título copiado.', 'success'); }
+      catch (_) { titleInput.focus(); titleInput.select(); notice('Não foi possível copiar automaticamente.', 'error'); }
+    });
+
+    const bCopyDesc = button('Copiar descrição', async () => {
+      const v = descInput.value.trim();
+      if (!v) { notice('Sem descrição para copiar.', 'error'); return; }
+      try { await navigator.clipboard.writeText(v); notice('Descrição copiada.', 'success'); }
+      catch (_) { descInput.focus(); descInput.select(); notice('Não foi possível copiar automaticamente.', 'error'); }
+    });
+
+    const bGen = button('Gerar copy', async () => {
+      bGen.disabled = true;
+      const old = bGen.textContent;
+      bGen.textContent = 'Gerando...';
+      try {
+        const y = await requestYoutubeCopy(item, { force: true, use_gemini: false });
+        fillCopyBlock(wrap, y);
+        notice('Copy gerada localmente.', 'success');
+      } catch (e) {
+        notice(e.message || String(e), 'error');
+      } finally {
+        bGen.disabled = false;
+        bGen.textContent = old;
+      }
+    });
+
+    actions.append(bCopyTitle, bCopyDesc, bGen);
+
+    if (geminiApiKeyAvailable) {
+      const bGem = button('Melhorar c/ Gemini', async () => {
+        bGem.disabled = true;
+        const old = bGem.textContent;
+        bGem.textContent = 'Gemini...';
+        try {
+          const y = await requestYoutubeCopy(item, { force: false, use_gemini: true });
+          fillCopyBlock(wrap, y);
+          notice('Copy melhorada com Gemini.', 'success');
+        } catch (e) {
+          notice(e.message || String(e), 'error');
+        } finally {
+          bGem.disabled = false;
+          bGem.textContent = old;
+        }
+      });
+      actions.append(bGem);
+    }
+
+    wrap.append(labelTitle, titleInput, labelDesc, descInput, meta, actions);
+    fillCopyBlock(wrap, item.youtube || null);
+
+    // Auto-generate local copy once when missing (fast/offline).
+    if (!item.youtube && manifest && item.clip_id) {
+      const key = String(manifest) + '::' + String(item.clip_id);
+      if (!copyInflight.has(key) && !copyCache.has(key)) {
+        requestYoutubeCopy(item, { force: false, use_gemini: false }).then((y) => {
+          if (y) fillCopyBlock(wrap, y);
+        }).catch(() => { /* silencioso: usuário pode clicar em Gerar copy */ });
+      }
+    }
+
+    return wrap;
+  }
+
   function renderFiles(files) {
     // Supports both legacy URL strings and rich objects from /api/jobs/{id}/files
     const items = (files || []).map((file) => {
       if (typeof file === 'string') {
         const url = outputURL(file);
-        return url ? { url, title: filename(url), category: '', clip_id: '', thumb_url: '', prompt_url: '', output_path: '', publish_path: '', publish_dir: '' } : null;
+        return url ? { url, title: filename(url), category: '', clip_id: '', thumb_url: '', prompt_url: '', output_path: '', publish_path: '', publish_dir: '', metadata_path: '', youtube: null } : null;
       }
       const url = outputURL(file.url || file.video_url || file.publish_url);
       if (!url) return null;
@@ -120,10 +347,13 @@
         output_path: file.output_path || '',
         publish_path: file.publish_path || '',
         publish_dir: file.publish_dir || '',
+        metadata_path: file.metadata_path || '',
+        youtube: file.youtube || null,
       };
     }).filter(Boolean);
 
-    const signature = JSON.stringify(items.map(i => i.url));
+    // Keep signature stable to avoid wiping user edits in copy fields.
+    const signature = JSON.stringify(items.map(i => [i.url, i.clip_id]));
     if (signature === fileSignature) return;
     fileSignature = signature;
     $('results').replaceChildren();
@@ -134,20 +364,31 @@
       const card = document.createElement('article'); card.className = 'result';
       const video = document.createElement('video'); video.controls = true; video.preload = 'none'; video.playsInline = true; video.src = item.url; video.setAttribute('aria-label', item.title || filename(item.url));
       const title = document.createElement('h3');
-      const badge = item.category ? `[${item.category.toUpperCase()}] ` : '';
+      const badge = item.category ? `[${String(item.category).toUpperCase()}] ` : '';
       title.textContent = (item.clip_id ? `${item.clip_id} ` : '') + badge + (item.title || filename(item.url));
       const meta = document.createElement('p');
       meta.className = 'hint';
       meta.style.margin = '6px 0 0 0';
-      const pub = item.publish_path || item.output_path || '';
+      const pub = item.publish_path ? `Publicado: ${item.publish_path}` : '';
       meta.textContent = pub ? pub : filename(item.url);
 
       const actions = document.createElement('div'); actions.className = 'result-actions';
-      const download = document.createElement('a'); download.className = 'button'; download.textContent = 'Baixar MP4'; download.href = item.url; download.download = filename(item.url); download.target = '_blank'; download.rel = 'noopener';
+      const download = document.createElement('a');
+      download.className = 'button';
+      download.href = item.url;
+      download.download = '';
+      download.textContent = 'Baixar';
       actions.append(download);
 
       if (item.thumb_url) {
-        const link = document.createElement('a'); link.className = 'button'; link.textContent = 'Ver thumbnail'; link.href = item.thumb_url; link.target = '_blank'; link.rel = 'noopener'; actions.append(link);
+        const link = document.createElement('a');
+        link.className = 'button';
+        link.textContent = 'Ver thumbnail';
+        link.title = 'Abrir o frame capturado do vídeo';
+        link.href = item.thumb_url;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        actions.append(link);
       }
 
       actions.append(button(item.prompt_url ? 'Copiar prompt' : 'Prompt ?', async () => {
@@ -194,44 +435,119 @@
         }
       }, !(manifest && item.clip_id)));
 
-      card.append(video, title, meta, actions);
+      const copyBlock = buildCopyBlock(item);
+      card.append(video, title, meta, actions, copyBlock);
       $('results').append(card);
     });
   }
-    async function loadFiles() {
+
+  async function loadFiles() {
+    if (!jobId) return;
     const data = await api('/api/jobs/' + encodeURIComponent(jobId) + '/files');
     const files = Array.isArray(data) ? data : (data && Array.isArray(data.files) ? data.files : null);
-    if (!Array.isArray(files)) throw new Error('A lista de arquivos retornada pelo servidor ? inv?lida.');
+    if (!Array.isArray(files)) throw new Error('A lista de arquivos retornada pelo servidor é inválida.');
     renderFiles(files);
   }
+
   function stopPolling() { clearTimeout(timer); timer = null; }
-  function schedule() { stopPolling(); timer = setTimeout(poll, 3000); }
+  function schedule() { stopPolling(); timer = setTimeout(poll, 1200); }
   async function poll() {
     if (!jobId || polling) return;
+    const requestedJobId = jobId;
     polling = true;
     try {
-      const data = await api('/api/jobs/' + encodeURIComponent(jobId));
+      const data = await api('/api/jobs/' + encodeURIComponent(requestedJobId));
+      if (jobId !== requestedJobId) return;
       if (data && data.manifest) manifest = data.manifest;
       if (Array.isArray(data.clips)) renderClips(data.clips);
       const total = Number(data.total) || 0;
       const processed = Number(data.processed) || 0;
       const failed = Number(data.failed) || 0;
-      const running = Number(data.running) || 0;
+      const skipped = Number(data.skipped) || 0;
+      const runningClips = Number(data.running_clips) || 0;
+      const phase = String(data.phase || '');
+      const status = String(data.status || 'pending');
       $('progress-area').hidden = false;
-      $('progress').max = total || 1;
-      $('progress').value = processed + failed + (running ? 0.5 : 0);
-      const parts = [processed + ' prontos / ' + total];
-      if (running) parts.push(running + ' em processamento');
+      const doneCount = processed + failed + skipped;
+      const isIndeterminate = status === 'running' && (phase === 'downloading' || phase === 'starting' || phase === 'preparing' || total <= 0);
+      if (isIndeterminate) {
+        $('progress').removeAttribute('value');
+        $('progress').max = 1;
+      } else {
+        $('progress').max = total || 1;
+        $('progress').value = Math.min(total || 1, doneCount + ((status === 'running' && doneCount < (total || 0)) ? 0.25 : 0));
+      }
+      const parts = [processed + ' prontos / ' + (total || '?')];
+      if (skipped) parts.push(skipped + ' pulados');
+      if (runningClips) parts.push(runningClips + ' em processamento');
       parts.push(failed + ' falhas');
-      $('progress-text').textContent = parts.join(' — ');
-      $('job-status').textContent = 'Job: ' + (data.status || 'pending');
-      const finished = ['done', 'completed', 'failed'].includes(data.status) || (total > 0 && processed + failed >= total);
+      if (data.current_clip) parts.push('atual: ' + data.current_clip);
+      $('progress-text').textContent = parts.join(' - ');
+      $('job-status').textContent = phaseLabel(phase, status);
+
+      etaSnapshot = {
+        etaSec: (data.eta_sec === null || data.eta_sec === undefined) ? null : Number(data.eta_sec),
+        elapsedSec: Number(data.elapsed_sec) || 0,
+        receivedAt: Date.now(),
+        phase: phase,
+        status: status,
+      };
+      startEtaTick();
+
+      const finished = ['done', 'completed', 'failed', 'cancelled'].includes(status) || (total > 0 && doneCount >= total && status !== 'running');
       activeJob = !finished; lock(busy);
       await loadFiles();
-      if (finished) { stopPolling(); notice(failed ? 'Processamento encerrado com ' + failed + ' falha(s). Consulte a fila.' : 'Processamento concluído. Seus arquivos estão na seção Resultado.', failed ? 'error' : 'success'); }
-      else schedule();
-    } catch (error) { notice(error.message, 'error'); schedule(); }
+      if (finished) {
+        stopPolling();
+        renderEta();
+        stopEtaTick();
+        const msg = status === 'cancelled'
+          ? 'Job cancelado.'
+          : (failed ? 'Processamento encerrado com ' + failed + ' falha(s). Consulte a fila.' : 'Processamento concluído. Seus arquivos estão na seção Resultado.');
+        notice(msg, (failed || status === 'cancelled') ? 'error' : 'success');
+      } else {
+        schedule();
+      }
+    } catch (error) {
+      if (error.status === 404) {
+        stopPolling();
+        stopEtaTick();
+        jobId = null;
+        activeJob = false;
+        lock(false);
+        notice('O job não existe mais no servidor. Você já pode iniciar outro.', 'error');
+        return;
+      }
+      notice(error.message, 'error'); schedule();
+    }
     finally { polling = false; }
+  }
+  async function restoreActiveJob(announce = false) {
+    try {
+      const data = await api('/api/jobs/active');
+      const job = data && data.job;
+      if (!job || !job.job_id || job.status !== 'running') return false;
+      stopPolling();
+      jobId = String(job.job_id);
+      if (job.manifest) manifest = job.manifest;
+      activeJob = true;
+      lock(false);
+      $('progress-area').hidden = false;
+      $('job-status').textContent = phaseLabel(job.phase || 'starting', job.status);
+      etaSnapshot = {
+        etaSec: (job.eta_sec === null || job.eta_sec === undefined) ? null : Number(job.eta_sec),
+        elapsedSec: Number(job.elapsed_sec) || 0,
+        receivedAt: Date.now(),
+        phase: String(job.phase || 'starting'),
+        status: String(job.status || 'running'),
+      };
+      startEtaTick();
+      if (announce) notice('Já existe um job em execução. Retomando o acompanhamento...', 'success');
+      poll();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
   async function execute(kind) {
     if (busy || activeJob) return;
@@ -248,17 +564,32 @@
         if (data.job_id === undefined || data.job_id === null) throw new Error('O servidor não retornou o identificador do job.');
         stopPolling(); jobId = String(data.job_id); manifest = data.manifest || null; activeJob = true;
         fileSignature = ''; $('results').replaceChildren(); $('results-empty').hidden = false; $('file-count').textContent = '0 ARQUIVOS';
+        etaSnapshot = { etaSec: null, elapsedSec: 0, receivedAt: Date.now(), phase: 'starting', status: 'running' };
+        $('progress-area').hidden = false;
+        $('progress').removeAttribute('value');
+        $('job-status').textContent = 'Iniciando';
+        $('progress-text').textContent = '0 prontos / ?';
+        startEtaTick();
         notice('Job iniciado. Acompanhando o processamento local...', 'success'); schedule();
       }
-    } catch (error) { notice(error.message, 'error'); }
+    } catch (error) {
+      if (kind === 'run' && error.status === 409) {
+        const restored = await restoreActiveJob(true);
+        if (!restored) notice(error.message, 'error');
+      } else {
+        notice(error.message, 'error');
+      }
+    }
     finally { lock(false); }
   }
-  async function check() {
+  async function check(options) {
+    const silent = !!(options && options.silent);
     $('check').disabled = true;
     try {
       const data = await api('/api/check');
       ['ffmpeg', 'ffprobe', 'ytdlp'].forEach((id) => { $(id).textContent = data[id] ? 'OK' : 'FALTA'; $(id).className = 'dep ' + (data[id] ? 'ok' : 'missing'); });
-      notice('Servidor local conectado. ' + (data.ffmpeg && data.ffprobe && data.ytdlp ? 'Todas as dependências estão disponíveis.' : 'Instale as dependências marcadas como FALTA.'), data.ffmpeg && data.ffprobe && data.ytdlp ? 'success' : 'error');
+      geminiApiKeyAvailable = !!data.gemini_api_key;
+      if (!silent) notice('Servidor local conectado. ' + (data.ffmpeg && data.ffprobe && data.ytdlp ? 'Todas as dependências estão disponíveis.' : 'Instale as dependências marcadas como FALTA.'), data.ffmpeg && data.ffprobe && data.ytdlp ? 'success' : 'error');
     } catch (error) {
       ['ffmpeg', 'ffprobe', 'ytdlp'].forEach((id) => { $(id).textContent = '—'; $(id).className = 'dep unknown'; }); notice(error.message, 'error');
     } finally { $('check').disabled = false; }
@@ -271,6 +602,8 @@
     try {
       const data = await api('/api/cancel', {});
       stopPolling();
+      stopEtaTick();
+      jobId = null;
       activeJob = false;
       lock(false);
       notice((data && data.message) || 'Job cancelado.', 'success');
@@ -278,7 +611,7 @@
       notice(error.message, 'error');
     }
   });
-  $('check').addEventListener('click', check);
+  $('check').addEventListener('click', () => check());
   $('crop').addEventListener('change', () => { $('crop-x').disabled = $('crop').value !== 'custom'; });
   $('bgm').addEventListener('change', () => { $('bgm-file').disabled = $('bgm').value !== 'file'; $('bgm-file').required = $('bgm').value === 'file'; });
   $('subs').addEventListener('change', () => { $('subs-model').disabled = !$('subs').checked; });
@@ -289,7 +622,14 @@
       await api('/api/' + kind, { manifest });
       notice(kind === 'resume' ? 'Retomada solicitada. Consultando o job existente.' : 'Thumbnails solicitadas. Atualizando os arquivos.', 'success');
       if (kind === 'resume') { activeJob = true; schedule(); } else await loadFiles();
-    } catch (error) { notice(error.message, 'error'); }
+    } catch (error) {
+      if (error.status === 409) {
+        const restored = await restoreActiveJob(true);
+        if (!restored) notice(error.message, 'error');
+      } else {
+        notice(error.message, 'error');
+      }
+    }
     finally { lock(false); }
   }));
   const dialog = document.createElement('dialog'); dialog.id = 'prompt-dialog';
@@ -298,29 +638,62 @@
   dialog.append(label, text, button('Fechar', () => dialog.close())); document.body.append(dialog);
   function geminiPromptTemplate() {
     const url = ($('url') && $('url').value.trim()) || '{{URL_DO_VIDEO}}';
-    return `Analise este v?deo e me d? os melhores cortes para publicar no YouTube.
-V?deo: ${url}
+    return `Você é um editor especialista em cortes de alta retenção para YouTube e Shorts em português do Brasil.
+Analise este vídeo do YouTube e selecione os melhores momentos para transformar em cortes.
+Vídeo: ${url}
 
-Quero:
-- 4 a 6 cortes longos
-- 8 a 12 shorts
-- Para cada tema forte: 1 longo + 2 shorts
+OBJETIVO
+- Gerar cortes com alto potencial de retenção no YouTube (longos e Shorts).
+- Priorizar gancho forte, conflito, revelação, história completa, emoção ou curiosidade.
+- Criar títulos realmente atraentes e descrições claras para cada corte, sempre fiéis ao que é dito no vídeo.
 
-Regras:
-- Longo: 6 a 10 minutos (s? passe de 10 se o trecho for muito completo)
-- Short: 20 a 60 segundos
-- Come?ar no gancho (sem introdu??o)
-- N?o terminar cortando a fala
+QUANTIDADE E TIPOS
+- 4 a 6 cortes LONGOS (16:9).
+- 8 a 12 SHORTS (9:16).
+- Para cada tema forte: 1 longo + no máximo 2 shorts (somente se forem momentos DIFERENTES do mesmo tema).
 
-Responda exatamente neste formato (repita para cada corte):
+REGRAS DE TÍTULO (MUITO IMPORTANTE)
+- Escreva em português do Brasil impecável, com acentuação, cedilha e pontuação corretas.
+- Cada título deve ser específico, curioso e direto, com 45 a 75 caracteres (máximo 100).
+- Use o conflito, a consequência ou a pergunta central do trecho; evite títulos genéricos como "Ótima reflexão" ou "Você precisa ver isso".
+- Pode despertar curiosidade e tensão, mas NUNCA prometa algo que o corte não entrega.
+- NÃO invente números, valores, nomes, fatos ou adjetivos que não apareçam no vídeo.
+- Não use aspas, emojis, CAIXA ALTA, numeração, ponto final, "corte", "clip" ou "parte 1/parte 2".
+- Não repita o mesmo título ou a mesma ideia entre cortes.
 
-L001 - T?tulo do corte
+REGRAS DE GANCHO E DESCRIÇÃO (CONTEXTO)
+- Gancho: uma frase curta e impactante, de preferência com as palavras ditas no próprio trecho, que faça o espectador querer assistir.
+- Contexto: uma descrição pronta para publicação com 2 a 4 frases (até 350 caracteres), explicando o momento e por que ele prende atenção.
+- Escreva o contexto de forma natural, clara e concreta, sem inventar informação, sem emojis e sem repetir o título.
+- O contexto será usado como base da descrição do vídeo; capriche na qualidade do texto.
+
+REGRAS DE CORTE
+- Longo: 6 a 10 minutos (passe de 10 s se for necessário para fechar a história).
+- Short: 20 a 160 segundos.
+- Comece no gancho (sem introdução, sem "bom dia", sem enrolação).
+- Termine em ponto natural (frase concluída, punchline ou desfecho). NUNCA corte no meio de uma fala.
+- SHORTS: cada short precisa ser 100% autocontido (início, meio e fim do momento NO MESMO CLIPE).
+- NÃO divida o mesmo assunto em 2 shorts em sequência (nada de parte 1/parte 2). Se o momento for grande, escolha UMA única janela melhor ou faça um longo.
+- Não repita o mesmo trecho/assunto entre shorts; evite sobreposição de timestamps.
+- Evite propaganda, leitura de comentários sem contexto e despedida.
+- Use timestamps reais do vídeo no formato MM:SS ou HH:MM:SS, sempre com início menor que fim.
+
+FORMATO DE RESPOSTA (obrigatório, sem texto antes ou depois)
+Responda exatamente neste formato, repetindo um bloco por corte:
+
+CORTES LONGOS
+
+L001 - Título objetivo do corte (sem numeração no título)
 Intervalo: MM:SS - MM:SS
-Por que funciona: ...
+Gancho: frase curta com o gancho
+Contexto: descrição do corte em 2 a 4 frases
 
-S001 - T?tulo do corte
+SHORTS
+
+S001 - Título objetivo do corte (sem numeração no título)
 Intervalo: MM:SS - MM:SS
-Por que funciona: ...`;
+Gancho: frase curta com o gancho
+Contexto: descrição do corte em 2 a 4 frases`;
   }
 
   function setGeminiPrompt() {
@@ -347,5 +720,8 @@ Por que funciona: ...`;
   if ($('gemini') && !$('gemini').value.trim()) setGeminiPrompt();
 
   window.addEventListener('pagehide', stopPolling);
-  check();
+  (async function init() {
+    const restored = await restoreActiveJob();
+    await check({ silent: restored });
+  }());
 }());

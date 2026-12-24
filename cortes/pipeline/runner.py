@@ -18,6 +18,7 @@ from ..outputs.metadata import clip_metadata_dict, now_iso, write_clip_metadata,
 from ..parsing.gemini_parser import parse_gemini_text
 from ..parsing.timeparse import format_ts
 from ..utils.deps import check_all, missing_required
+from ..utils.engines import ffmpeg_exe, ffprobe_exe
 from ..utils.fs import ensure_dir, file_size, has_disk_space, read_text, slugify, write_json_atomic, write_text_atomic
 from ..utils.log import get_logger, setup_logging
 from ..utils.subprocessx import is_cancelled, run_cmd
@@ -180,9 +181,35 @@ def run_job(
     only_ids: set[str] | None = None,
     retry_failed: bool = False,
     layout_root: Path | None = None,
+    progress_cb=None,
 ) -> dict[str, Any]:
     if not job.url and not job.source_file:
         raise JobError("Informe --url ou --source-file.")
+
+    job_started_at = time.time()
+    job_started_at_iso = now_iso()
+    progress_state: dict[str, Any] = {
+        "phase": "starting",
+        "started_at": job_started_at_iso,
+        "elapsed_sec": 0.0,
+        "eta_sec": None,
+        "current_clip": "",
+        "processed": 0,
+        "skipped": 0,
+        "failed": 0,
+        "total": 0,
+    }
+
+    def _emit_progress(**updates: Any) -> None:
+        progress_state.update(updates)
+        progress_state["elapsed_sec"] = max(0.0, time.time() - job_started_at)
+        if progress_cb:
+            try:
+                progress_cb(dict(progress_state))
+            except Exception:
+                pass
+
+    _emit_progress(phase="starting")
 
     # Preflight deps
     dep_statuses = check_all()
@@ -199,8 +226,10 @@ def run_job(
 
     gemini_text = _load_gemini_text(job)
     report = parse_gemini_text(gemini_text)
+    _emit_progress(phase="parsing", total=len(report.clips))
 
     # Resolve metadata (best-effort; do not block dry-run parse)
+    _emit_progress(phase="preparing")
     if job.url:
         try:
             meta = _resolve_video_meta(job, get_logger())
@@ -267,7 +296,9 @@ def run_job(
     if not dry_run:
         if not has_disk_space(layout.root):
             logger.warning("Pouco espaço livre em disco no destino: %s", layout.root)
+        _emit_progress(phase='downloading', current_clip='')
         source_path, source_info = _ensure_source(job, layout, logger)
+        _emit_progress(phase='preparing')
         probe = probe_media(source_path)
         if probe.duration_sec > 0:
             duration_sec = probe.duration_sec
@@ -326,17 +357,32 @@ def run_job(
     processed = 0
     skipped = 0
     failed = 0
+    total_clips = len(clips)
+    render_samples: list[float] = []
+    finalized_count = 0
+
+    def _eta_sec_remaining() -> float | None:
+        remaining = max(0, total_clips - finalized_count)
+        if not render_samples or remaining <= 0:
+            return None if not render_samples else 0.0
+        avg = sum(render_samples) / len(render_samples)
+        return max(0.0, avg * remaining)
+
+    _emit_progress(phase="rendering", total=total_clips, processed=processed, skipped=skipped, failed=failed, current_clip="", eta_sec=(0.0 if total_clips == 0 else None))
 
     for idx, clip in enumerate(clips, start=1):
         if is_cancelled():
             logger.warning("Cancelamento solicitado; interrompendo job.")
             manifest.data["status"] = "cancelled"
             manifest.save()
+            _emit_progress(phase="cancelled", total=total_clips, processed=processed, skipped=skipped, failed=failed, current_clip="", eta_sec=0.0)
             break
         if clip.status == "skipped":
             manifest.set_clip_status(clip.id, status="skipped", error=clip.error, title=clip.title, category=clip.category)
             summary_rows.append({"clip_id": clip.id, "category": clip.category, "status": "skipped", "title": clip.title, "start": format_ts(clip.start_sec), "end": format_ts(clip.end_sec), "duration_sec": round(clip.duration_sec, 3), "output_file": "", "error": clip.error})
             skipped += 1
+            finalized_count += 1
+            _emit_progress(phase="rendering", total=total_clips, processed=processed, skipped=skipped, failed=failed, current_clip=clip.id, eta_sec=_eta_sec_remaining())
             continue
 
         prev = manifest.data.get("clips", {}).get(clip.id, {})
@@ -389,6 +435,8 @@ def run_job(
                     logger.info("Pulando %s (já concluído): %s", clip.id, prev_output)
                 summary_rows.append({"clip_id": clip.id, "category": clip.category, "status": "done", "title": clip.title, "start": format_ts(clip.start_sec), "end": format_ts(clip.end_sec), "duration_sec": round(clip.duration_sec, 3), "output_file": str(prev_output), "error": "", "thumb_path": str(thumb_info.get("thumb_path") or ""), "thumb_prompt_path": str(thumb_info.get("prompt_path") or "")})
                 skipped += 1
+                finalized_count += 1
+                _emit_progress(phase="rendering", total=total_clips, processed=processed, skipped=skipped, failed=failed, current_clip=clip.id, eta_sec=_eta_sec_remaining())
                 continue
         if not force and not retry_failed and prev_status == "failed":
             # default: don't auto-skip failed unless retry-failed? We'll retry failed by default? better skip only done.
@@ -398,6 +446,8 @@ def run_job(
             pass
 
         # compute padded range
+        _emit_progress(phase="rendering", total=total_clips, processed=processed, skipped=skipped, failed=failed, current_clip=clip.id, eta_sec=_eta_sec_remaining())
+        clip_started_perf = time.time()
         padded_start = max(0.0, clip.start_sec - config.margin_before)
         padded_end = clip.end_sec + config.margin_after
         if duration_sec > 0:
@@ -408,6 +458,9 @@ def run_job(
             clip.error = "duração inválida após aplicar margens"
             manifest.set_clip_status(clip.id, status="failed", error=clip.error)
             failed += 1
+            finalized_count += 1
+            render_samples.append(max(0.0, time.time() - clip_started_perf))
+            _emit_progress(phase="rendering", total=total_clips, processed=processed, skipped=skipped, failed=failed, current_clip=clip.id, eta_sec=_eta_sec_remaining())
             continue
 
         # output paths
@@ -446,6 +499,74 @@ def run_job(
                         v1_meta["bgm"] = {"path": "", "note": "nenhuma música encontrada"}
                         logger.warning("BGM habilitada, mas nenhuma música encontrada em %s", config.bgm_dir)
 
+            # Subtitles (P0.2): prepare ASS before the main render so we can burn in a single encode.
+            ass_path: Path | None = None
+            subs_fallback_second_pass = False
+            if config.subs_enabled and clip.category == "short":
+                tmp_audio: Path | None = None
+                try:
+                    if not bool(meta.get("has_audio", True)):
+                        v1_meta["subtitles_status"] = "skipped_no_audio"
+                        logger.warning("Legenda ignorada para %s: fonte sem ?udio.", clip.id)
+                    else:
+                        from ..media.subtitles import words_cache_path_for_clip
+                        cache_path = words_cache_path_for_clip(clip_dir)
+                        transcribe_source: Path | None = None
+                        if cache_path.exists():
+                            # Cache hit: no media source needed for transcription.
+                            transcribe_source = source_path
+                        else:
+                            # Extract only the clip audio segment (fast) instead of rendering video twice.
+                            tmp_audio = clip_dir / "clip.audio.tmp.wav"
+                            audio_cmd = [
+                                ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
+                                "-ss", f"{padded_start:.3f}",
+                                "-i", str(source_path),
+                                "-t", f"{padded_dur:.3f}",
+                                "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                                str(tmp_audio),
+                            ]
+                            logger.debug("FFmpeg audio-extract cmd: %s", " ".join(audio_cmd))
+                            audio_res = run_ffmpeg(audio_cmd, timeout=600)
+                            if audio_res.ok and tmp_audio.exists() and file_size(tmp_audio) > 0:
+                                transcribe_source = tmp_audio
+                            else:
+                                logger.warning("Extra??o de ?udio falhou para %s (%s); usar? fallback de 2-pass.", clip.id, (audio_res.output or audio_res.returncode))
+                                if tmp_audio.exists():
+                                    try:
+                                        tmp_audio.unlink()
+                                    except OSError:
+                                        pass
+                                tmp_audio = None
+                                transcribe_source = None
+                                subs_fallback_second_pass = True
+
+                        if transcribe_source is not None:
+                            subs = generate_subtitles_for_clip(transcribe_source, clip_dir, config)
+                            v1_meta["subtitles"] = subs
+                            candidate = Path(subs["ass_path"]) if subs.get("ass_path") else None
+                            if candidate and candidate.exists() and candidate.stat().st_size > 0 and int(subs.get("words_count", 0)) > 0:
+                                ass_path = candidate
+                                v1_meta["subtitles_status"] = "ready"
+                                logger.info("Legenda pronta para %s (%d palavras, single-pass).", clip.id, int(subs.get("words_count", 0)))
+                            else:
+                                v1_meta["subtitles_status"] = "empty"
+                                logger.warning("Legenda sem palavras/eventos para %s; renderizando sem burn-in.", clip.id)
+                except Exception as e:
+                    logger.warning("Legenda autom?tica falhou para %s: %s", clip.id, e)
+                    v1_meta["subtitles"] = {"ok": False, "error": str(e)}
+                    v1_meta["subtitles_status"] = "error"
+                    ass_path = None
+                finally:
+                    if tmp_audio and tmp_audio.exists():
+                        try:
+                            tmp_audio.unlink()
+                        except OSError:
+                            pass
+            elif config.subs_enabled and clip.category != "short":
+                v1_meta["subtitles_status"] = "skipped_non_short"
+
+
             cmd_spec = build_cut_command(
                 source=source_path,
                 output=tmp_file,
@@ -457,26 +578,29 @@ def run_job(
                 crop_x_expr=crop_x_expr,
                 crop_y_expr=crop_y_expr,
                 bgm_path=bgm_path,
-                subtitles_ass_path=None,
+                subtitles_ass_path=ass_path,
             )
             logger.debug("FFmpeg cmd: %s", " ".join(cmd_spec.cmd))
             res = run_ffmpeg(cmd_spec.cmd, timeout=3600)
             if not res.ok:
-                raise RuntimeError(res.output or f"ffmpeg retornou código {res.returncode}")
+                raise RuntimeError(res.output or f"ffmpeg retornou c?digo {res.returncode}")
             if not tmp_file.exists() or file_size(tmp_file) == 0:
-                raise RuntimeError("ffmpeg finalizou mas o arquivo de saída não foi criado corretamente")
+                raise RuntimeError("ffmpeg finalizou mas o arquivo de sa?da n?o foi criado corretamente")
 
-            # Subtitles (burn-in as second pass for perfect sync)
-            if config.subs_enabled and clip.category == "short":
+            if ass_path and v1_meta.get("subtitles_status") == "ready":
+                v1_meta["subtitles_status"] = "burned_single_pass"
+
+            # Fallback: only when audio extraction failed and there was no cache.
+            if subs_fallback_second_pass and config.subs_enabled and clip.category == "short":
                 try:
                     subs = generate_subtitles_for_clip(tmp_file, clip_dir, config)
                     v1_meta["subtitles"] = subs
-                    ass_path = Path(subs["ass_path"]) if subs.get("ass_path") else None
-                    if ass_path and ass_path.exists() and ass_path.stat().st_size > 0 and int(subs.get("words_count", 0)) > 0:
+                    candidate = Path(subs["ass_path"]) if subs.get("ass_path") else None
+                    if candidate and candidate.exists() and candidate.stat().st_size > 0 and int(subs.get("words_count", 0)) > 0:
                         burned_tmp = clip_dir / "clip.subbed.tmp.mp4"
-                        vf_sub = f"subtitles='{__import__('cortes.media.subtitles', fromlist=['ffmpeg_escape_filter_path']).ffmpeg_escape_filter_path(ass_path)}'"
+                        vf_sub = f"subtitles='{__import__('cortes.media.subtitles', fromlist=['ffmpeg_escape_filter_path']).ffmpeg_escape_filter_path(candidate)}'"
                         sub_cmd = [
-                            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                            ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
                             "-i", str(tmp_file),
                             "-map", "0:v:0", "-map", "0:a:0?",
                             "-vf", vf_sub,
@@ -485,31 +609,29 @@ def run_job(
                             "-movflags", "+faststart",
                             str(burned_tmp),
                         ]
-                        logger.debug("FFmpeg subtitle burn cmd: %s", " ".join(sub_cmd))
+                        logger.debug("FFmpeg subtitle burn cmd (fallback): %s", " ".join(sub_cmd))
                         sub_res = run_ffmpeg(sub_cmd, timeout=3600)
                         if sub_res.ok and burned_tmp.exists() and file_size(burned_tmp) > 0:
                             tmp_file.unlink(missing_ok=True)
                             burned_tmp.replace(tmp_file)
-                            v1_meta["subtitles_status"] = "burned"
-                            logger.info("Legenda aplicada em %s (%d palavras).", clip.id, int(subs.get("words_count", 0)))
+                            v1_meta["subtitles_status"] = "burned_fallback_2pass"
+                            logger.info("Legenda aplicada (fallback 2-pass) em %s (%d palavras).", clip.id, int(subs.get("words_count", 0)))
                         else:
-                            logger.warning("Falha ao queimar legendas em %s: %s", clip.id, sub_res.output)
+                            logger.warning("Falha ao queimar legendas (fallback) em %s: %s", clip.id, sub_res.output)
                             v1_meta["subtitles_status"] = "burn_failed"
                             v1_meta["subtitles"]["burn_error"] = sub_res.output
                             if burned_tmp.exists():
                                 burned_tmp.unlink(missing_ok=True)
                     else:
-                        logger.warning("Legenda gerada sem palavras/eventos para %s; mantendo sem burn-in.", clip.id)
                         v1_meta["subtitles_status"] = "empty"
+                        logger.warning("Legenda sem palavras/eventos para %s (fallback); mantendo sem burn-in.", clip.id)
                 except Exception as e:
-                    logger.warning("Legenda autom?tica falhou para %s: %s", clip.id, e)
+                    logger.warning("Legenda autom?tica (fallback) falhou para %s: %s", clip.id, e)
                     v1_meta["subtitles"] = {"ok": False, "error": str(e)}
                     v1_meta["subtitles_status"] = "error"
-            elif config.subs_enabled and clip.category != "short":
-                v1_meta["subtitles_status"] = "skipped_non_short"
 
             # validate output is readable
-            probe_out = run_cmd(["ffprobe", "-v", "error", "-show_format", "-of", "json", str(tmp_file)], timeout=60)
+            probe_out = run_cmd([ffprobe_exe(), "-v", "error", "-show_format", "-of", "json", str(tmp_file)], timeout=60)
             if not probe_out.ok:
                 raise RuntimeError(f"saída gerada, mas ffprobe não conseguiu ler: {probe_out.output}")
 
@@ -565,6 +687,9 @@ def run_job(
             manifest.set_clip_status(clip.id, status="done", title=clip.title, category=clip.category, output_path=str(out_file), error="", finished_at=now_iso(), command=cmd_spec.cmd, thumbnail=thumbnail_dict, thumbnail_status=("done" if thumbnail_dict.get("ok") else ("failed" if thumbnail_dict else "skipped")), shorts_v1=v1_meta, publish=publish_paths)
             summary_rows.append({"clip_id": clip.id, "category": clip.category, "status": "done", "title": clip.title, "start": format_ts(clip.start_sec), "end": format_ts(clip.end_sec), "duration_sec": round(clip.duration_sec, 3), "output_file": str(out_file), "error": "", "thumb_path": thumbnail_dict.get("thumb_path", ""), "thumb_prompt_path": thumbnail_dict.get("prompt_path", ""), "publish_path": publish_paths.get("video", "")})
             processed += 1
+            finalized_count += 1
+            render_samples.append(max(0.0, time.time() - clip_started_perf))
+            _emit_progress(phase="rendering", total=total_clips, processed=processed, skipped=skipped, failed=failed, current_clip=clip.id, eta_sec=_eta_sec_remaining())
         except Exception as e:  # noqa: BLE001
             err = str(e)
             logger.exception("Falha no clipe %s: %s", clip.id, err)
@@ -578,22 +703,36 @@ def run_job(
             manifest.set_clip_status(clip.id, status="failed", title=clip.title, category=clip.category, output_path=str(out_file), error=err, finished_at=now_iso())
             summary_rows.append({"clip_id": clip.id, "category": clip.category, "status": "failed", "title": clip.title, "start": format_ts(clip.start_sec), "end": format_ts(clip.end_sec), "duration_sec": round(clip.duration_sec, 3), "output_file": str(out_file), "error": err})
             failed += 1
+            finalized_count += 1
+            render_samples.append(max(0.0, time.time() - clip_started_perf))
+            _emit_progress(phase="rendering", total=total_clips, processed=processed, skipped=skipped, failed=failed, current_clip=clip.id, eta_sec=_eta_sec_remaining())
 
     # summary
     summary_path = layout.exports_dir / "summary.csv"
     # include parse errors as info rows? no
     write_summary_csv(summary_path, summary_rows)
     manifest.data["updated_at"] = now_iso()
-    manifest.data["summary"] = {"processed": processed, "skipped": skipped, "failed": failed, "total": len(clips)}
+    manifest.data["summary"] = {
+        "processed": processed,
+        "skipped": skipped,
+        "failed": failed,
+        "total": len(clips),
+        "started_at": job_started_at_iso,
+        "elapsed_sec": round(max(0.0, time.time() - job_started_at), 3),
+    }
     manifest.save()
 
     cancelled = is_cancelled()
     if cancelled:
-        logger.warning("Job cancelado pelo usuário. processados=%d pulados=%d falhos=%d", processed, skipped, failed)
+        logger.warning("Job cancelado pelo usuario. processados=%d pulados=%d falhos=%d", processed, skipped, failed)
     else:
-        logger.info("Concluído. processados=%d pulados=%d falhos=%d", processed, skipped, failed)
+        logger.info("Concluido. processados=%d pulados=%d falhos=%d", processed, skipped, failed)
     logger.info("Manifest: %s", layout.manifest_path)
     logger.info("Resumo CSV: %s", summary_path)
+
+    final_phase = "cancelled" if cancelled else "done"
+    final_elapsed = round(max(0.0, time.time() - job_started_at), 3)
+    _emit_progress(phase=final_phase, total=len(clips), processed=processed, skipped=skipped, failed=failed, current_clip="", eta_sec=0.0, elapsed_sec=final_elapsed)
 
     return {
         "layout": str(layout.root),
@@ -606,4 +745,9 @@ def run_job(
         "parse_errors": report.errors,
         "warnings": report.warnings + warnings,
         "cancelled": cancelled,
+        "phase": final_phase,
+        "started_at": job_started_at_iso,
+        "elapsed_sec": final_elapsed,
+        "eta_sec": 0.0,
+        "current_clip": "",
     }

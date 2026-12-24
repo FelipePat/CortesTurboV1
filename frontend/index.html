@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="CortesTURBO — painel local para transformar vídeos do YouTube em cortes e Shorts.">
-  <title>CORTES TURBO v0.5b</title>
+  <title>CORTES TURBO v0.6.5</title>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
@@ -12,7 +12,7 @@
 <div class="app">
   <header>
     <div class="topline"><span>FERRAMENTA LOCAL / SEM API PAGA</span><span>EST. 2026</span></div>
-    <div class="heading"><div><h1 aria-label="CORTES TURBO v0.5b">CORTES<span class="turbo">TURBO</span><small>v0.5b</small></h1><p>Vídeo longo entra. Cortes prontos saem.</p></div><span class="local-tag">[ MODO LOCAL ]</span></div>
+    <div class="heading"><div><h1 aria-label="CORTES TURBO v0.6.5">CORTES<span class="turbo">TURBO</span><small>v0.6.5</small></h1><p>Vídeo longo entra. Cortes prontos saem.</p></div><span class="local-tag">[ MODO LOCAL ]</span></div>
     <div class="dependencies"><div class="dep-list"><span class="dep-label">DEPENDÊNCIAS</span><span>ffmpeg <b id="ffmpeg" class="dep unknown">—</b></span><span>ffprobe <b id="ffprobe" class="dep unknown">—</b></span><span>yt-dlp <b id="ytdlp" class="dep unknown">—</b></span></div><button id="check" class="small-button" type="button">Verificar conexão</button></div>
   </header>
   <main>
@@ -60,7 +60,11 @@
     </form>
     <section class="panel" aria-labelledby="queue-title">
       <div class="panel-title"><h2 id="queue-title"><span>03</span> FILA / PROGRESSO</h2><span id="clip-count">0 CORTES</span></div>
-      <div class="progress-area" id="progress-area" hidden><div class="progress-label"><span id="job-status">Aguardando</span><span id="progress-text">0 / 0</span></div><progress id="progress" value="0" max="1" aria-label="Progresso dos cortes"></progress></div>
+      <div class="progress-area" id="progress-area" hidden>
+        <div class="progress-label"><span id="job-status">Aguardando</span><span id="progress-text">0 / 0</span></div>
+        <progress id="progress" value="0" max="1" aria-label="Progresso dos cortes"></progress>
+        <div class="progress-label eta-label"><span id="eta-text">ETA: --:--</span><span id="elapsed-text">Decorrido: 00:00</span></div>
+      </div>
       <div class="table-wrap"><table><thead><tr><th scope="col">Título</th><th scope="col">Início → fim</th><th scope="col">Duração</th><th scope="col">Tipo</th><th scope="col">Status</th></tr></thead><tbody id="clips"></tbody></table></div>
       <div class="empty" id="queue-empty"><span class="empty-symbol" aria-hidden="true">[ ... ]</span><strong>A fila ainda está vazia.</strong><p>Cole a URL e o texto do Gemini. Depois, valide os cortes.</p></div>
       <div class="panel-foot"><span>ATUALIZAÇÃO A CADA 3 SEGUNDOS</span><div><button id="resume" class="small-button" type="button" disabled>Retomar job</button><button id="thumbs" class="small-button" type="button" disabled>Regerar thumbnails</button></div></div>
@@ -75,7 +79,7 @@
       <div class="panel-body"><div class="label-row"><label for="batch">queue.json</label><span class="soon">EM BREVE</span></div><textarea id="batch" rows="2" placeholder="Cole o conteúdo do queue.json..." disabled></textarea><div class="batch-actions"><label class="file-label">Escolher arquivo <input type="file" accept=".json,application/json" disabled aria-label="Escolher queue.json"></label><button type="button" disabled>Rodar fila — em breve</button></div><p class="hint">O processamento em lote aguarda um endpoint no servidor local.</p></div>
     </section>
   </main>
-  <footer><span>CORTES TURBO v0.5b <span class="footer-dot">/</span> FEITO PARA RODAR NO SEU PC.</span><span>127.0.0.1:8000</span></footer>
+  <footer><span>CORTES TURBO v0.6.5 <span class="footer-dot">/</span> FEITO PARA RODAR NO SEU PC.</span><span>127.0.0.1:8000</span></footer>
 </div>
 </body>
 </html>

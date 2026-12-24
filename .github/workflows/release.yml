@@ -1,0 +1,88 @@
+name: Stable Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate stable semver tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            Write-Error "O release só pode ser publicado por tags estáveis vX.Y.Z (sem beta/prerelease): $tag"
+            exit 1
+          }
+          $version = $tag.Substring(1)
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Versão estável: $version"
+
+      - name: Install build tools
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Build launcher executable
+        run: pyinstaller --noconfirm --clean --distpath dist/launcher --workpath build/launcher packaging/cortes_launcher.spec
+
+      - name: Cache runtime artifact
+        id: runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: dist/runtime
+          key: runtime-${{ runner.os }}-${{ hashFiles('requirements-runtime.txt', 'packaging/engine_sources.json') }}
+
+      - name: Build relocatable Python runtime
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        run: python packaging/build_runtime.py --out-dir dist/runtime --cache-dir dist/cache
+
+      - name: Build app package and update manifest
+        shell: pwsh
+        run: |
+          python packaging/build_release.py `
+            --version "$env:VERSION" `
+            --runtime-info "dist/runtime/runtime-info.json" `
+            --launcher-exe "dist/launcher/CortesTURBO.exe" `
+            --out-dir "dist/release" `
+            --notes "CortesTURBO v$env:VERSION"
+
+      - name: Publish stable GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $version = $env:VERSION
+          $relDir = "dist/release"
+          $assets = @("$relDir/app.zip")
+          $assets += (Get-ChildItem "$relDir/runtime-*.zip" | ForEach-Object { $_.FullName })
+          $assets += @("$relDir/CortesTURBO.exe", "$relDir/update.json")
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --draft --title "CortesTURBO v$version" --notes "CortesTURBO v$version"
+            if ($LASTEXITCODE -ne 0) { throw "Falha ao criar rascunho do release $tag" }
+          }
+          gh release upload $tag @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao enviar assets do release $tag" }
+          gh release edit $tag --draft=false --latest --prerelease=false
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao publicar release $tag" }
+          Write-Host "Release estável $tag publicada com sucesso."

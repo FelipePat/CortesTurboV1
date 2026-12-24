@@ -6,6 +6,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..utils.engines import yt_dlp_base_cmd
 from ..utils.subprocessx import CmdResult, run_cmd
 
 
@@ -20,9 +21,7 @@ class DownloadResult:
 
 
 def _yt_dlp_base_cmd() -> list[str]:
-    if shutil.which("yt-dlp"):
-        return ["yt-dlp"]
-    return [sys.executable, "-m", "yt_dlp"]
+    return yt_dlp_base_cmd()
 
 
 def get_video_info(url: str) -> tuple[dict, CmdResult]:

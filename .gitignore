@@ -13,3 +13,9 @@ output/
 .DS_Store
 Thumbs.db
 /jobs/*.local.json
+
+# Builds locais (PyInstaller, runtime e release)
+build/
+dist/
+*.spec.bak
+CortesTURBO.update.exe

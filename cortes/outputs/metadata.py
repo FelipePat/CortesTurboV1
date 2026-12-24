@@ -95,6 +95,15 @@ def write_clip_metadata(clip_dir: Path, meta: dict[str, Any]) -> None:
             lines.append(f"Prompt thumbnail: {thumb.get('prompt_path')}")
         if thumb.get("selected_time_sec") is not None:
             lines.append(f"Thumbnail frame (s): {thumb.get('selected_time_sec')}")
+    yt = meta.get("youtube") if isinstance(meta.get("youtube"), dict) else {}
+    yt_title = str(yt.get("title") or meta.get("youtube_title") or "").strip()
+    yt_desc = str(yt.get("description") or meta.get("youtube_description") or "").strip()
+    if yt_title:
+        lines.append(f"Título YouTube: {yt_title}")
+    if yt_desc:
+        lines.append("Descrição YouTube:")
+        lines.append(yt_desc)
+        lines.append("")
     if meta.get("error"):
         lines.append(f"Erro: {meta['error']}")
     write_text_atomic(clip_dir / "metadata.txt", "\n".join(lines) + "\n")

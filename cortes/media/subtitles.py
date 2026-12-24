@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import RenderConfig
+from ..paths import get_paths
 from ..utils.fs import ensure_dir, write_text_atomic
 from ..utils.subprocessx import run_cmd
 
@@ -109,17 +110,44 @@ def _patch_faster_whisper_av_compat() -> None:
     ft.decode_audio = decode_audio_compat
 
 
-def transcribe_words(audio_or_video_path: Path, config: RenderConfig) -> list[WordTS]:
+_WHISPER_MODEL_CACHE: dict[tuple[str, str, str], Any] = {}
+_WHISPER_MODEL_LOCK = __import__("threading").Lock()
+
+
+def _get_whisper_model(config: RenderConfig):
     try:
         from faster_whisper import WhisperModel  # type: ignore
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(
-            "faster-whisper não está instalado. Instale com: pip install faster-whisper"
+            "faster-whisper n?o est? instalado. Instale com: pip install faster-whisper"
         ) from e
 
     _patch_faster_whisper_av_compat()
 
     model_name, device, compute = _pick_whisper_model(config)
+    key = (model_name, device, compute)
+    with _WHISPER_MODEL_LOCK:
+        cached = _WHISPER_MODEL_CACHE.get(key)
+        if cached is not None:
+            return cached, model_name, device, compute
+    # Load outside lock to avoid blocking other work during download/init.
+    model = WhisperModel(
+        model_name,
+        device=device,
+        compute_type=compute,
+        download_root=str(get_paths().whisper_models_dir),
+    )
+    with _WHISPER_MODEL_LOCK:
+        existing = _WHISPER_MODEL_CACHE.get(key)
+        if existing is None:
+            _WHISPER_MODEL_CACHE[key] = model
+        else:
+            model = existing
+    return model, model_name, device, compute
+
+
+def transcribe_words(audio_or_video_path: Path, config: RenderConfig) -> list[WordTS]:
+    model, _model_name, _device, _compute = _get_whisper_model(config)
     last_err: Exception | None = None
 
     # Try a few safe configurations (model download may happen on first run).
@@ -129,7 +157,6 @@ def transcribe_words(audio_or_video_path: Path, config: RenderConfig) -> list[Wo
         {"word_timestamps": False, "vad_filter": False, "beam_size": 5},
     ]
 
-    model = WhisperModel(model_name, device=device, compute_type=compute)
     for opts in attempts:
         try:
             segments, _info = model.transcribe(str(audio_or_video_path), **opts)
@@ -170,13 +197,13 @@ def transcribe_words(audio_or_video_path: Path, config: RenderConfig) -> list[Wo
                         cur = nxt
             if words:
                 return words
-            last_err = RuntimeError("transcrição não retornou palavras")
+            last_err = RuntimeError("transcri??o n?o retornou palavras")
         except Exception as e:  # noqa: BLE001
             last_err = e
             continue
 
     if last_err:
-        raise RuntimeError(f"falha ao transcrever áudio: {last_err}") from last_err
+        raise RuntimeError(f"falha ao transcrever ?udio: {last_err}") from last_err
     return []
 
 

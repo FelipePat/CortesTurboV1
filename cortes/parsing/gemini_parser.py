@@ -12,7 +12,7 @@ LONG_HINTS = re.compile(r"\b(cortes?\s+longos?|longos?|horizontal|16\s*:\s*9|lon
 SHORT_HINTS = re.compile(r"\b(shorts?|curtos?|vertical|9\s*:\s*16|reels?|tiktok)\b", re.IGNORECASE)
 TITLE_HINT = re.compile(r"^(t[íi]tulo|title|nome)\s*[:\-]\s*(.+)$", re.IGNORECASE)
 HOOK_HINT = re.compile(r"^(gancho|hook)\s*[:\-]\s*(.+)$", re.IGNORECASE)
-CONTEXT_HINT = re.compile(r"^(contexto|por\s*qu[eê]|motivo|why)\s*[:\-]\s*(.+)$", re.IGNORECASE)
+CONTEXT_HINT = re.compile(r"^(contexto|descri[çc][ãa]o|description|resumo|por\s*qu[eê]|motivo|why)\s*[:\-]\s*(.+)$", re.IGNORECASE)
 TIME_LABEL_RE = re.compile(r"^(tempo|minutagem|trecho|timestamp|intervalo)\s*[:\-]\s*(.+)$", re.IGNORECASE)
 
 
@@ -27,6 +27,10 @@ def _detect_category(line: str, current: Category) -> Category:
     raw = strip_markdown(clean_line(line)).lower()
     if not raw:
         return current
+    # Explicit clip ID prefix (S001 / L001) is a strong category signal.
+    m_id = re.match(r"^([sl])\s*\d{1,4}\b", raw)
+    if m_id:
+        return "short" if m_id.group(1) == "s" else "long"
     is_long = bool(LONG_HINTS.search(raw))
     is_short = bool(SHORT_HINTS.search(raw))
     # heading-like lines get priority
@@ -64,6 +68,19 @@ def _extract_field(line: str) -> tuple[str, str] | None:
     return None
 
 
+def _is_category_heading_text(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    if not (LONG_HINTS.search(s) or SHORT_HINTS.search(s)):
+        return False
+    # If removing category hint words leaves almost nothing, it's a heading label.
+    leftover = LONG_HINTS.sub("", s)
+    leftover = SHORT_HINTS.sub("", leftover)
+    leftover = re.sub(r"[\s:??\-#*|]+", " ", leftover).strip()
+    return len(leftover) < 4
+
+
 def _looks_like_title(line: str) -> bool:
     s = strip_markdown(clean_line(line))
     if not s:
@@ -87,13 +104,16 @@ def _title_from_line(line: str) -> str:
     rng = find_first_range(s)
     if rng:
         s = s.replace(rng.raw, " ")
-    s = re.sub(r"^\s*[-*•\d.)]+\s*", "", s)
+    s = re.sub(r"^\s*[-*?\d.)]+\s*", "", s)
+    # remove clip IDs like S001 / L002 / Corte 1
+    s = re.sub(r"(?i)^(?:[SL]\s*\d{1,4}|corte\s*\d{1,4}|clip\s*\d{1,4})\s*[-:.)\]]\s*", "", s)
     s = re.sub(r"\b(tempo|minutagem|trecho|timestamp|intervalo)\s*[:\-]\s*", "", s, flags=re.IGNORECASE)
     s = re.sub(r"\s+", " ", s).strip(" -:|\t")
     # if still has "Titulo: ..." style remnants
     m = TITLE_HINT.match(s)
     if m:
         s = m.group(2).strip()
+        s = re.sub(r"(?i)^(?:[SL]\s*\d{1,4}|corte\s*\d{1,4}|clip\s*\d{1,4})\s*[-:.)\]]\s*", "", s).strip(" -:|\t")
     return s.strip()
 
 
@@ -126,7 +146,7 @@ def _parse_table(lines: list[str], start_idx: int, current: Category) -> tuple[l
 
     idx_title = col_idx("título", "titulo", "title", "nome", "gancho")
     idx_hook = col_idx("hook", "gancho")
-    idx_ctx = col_idx("contexto", "por que", "porque", "motivo")
+    idx_ctx = col_idx("contexto", "descrição", "descricao", "description", "resumo", "por que", "porque", "motivo")
     idx_time = col_idx("tempo", "trecho", "intervalo", "minutagem", "timestamp")
     idx_start = col_idx("início", "inicio", "start")
     idx_end = col_idx("fim", "end")
@@ -294,12 +314,12 @@ def parse_gemini_text(text: str) -> ParseReport:
                 if seg == bl and bl == stripped:
                     candidate = _title_from_line(seg)
                     if candidate and not title:
-                        if not (LONG_HINTS.search(candidate) or SHORT_HINTS.search(candidate)) or len(candidate) > 30:
+                        if not _is_category_heading_text(candidate):
                             title = candidate
                     continue
                 if seg == bl and bl != stripped and not title and _looks_like_title(seg):
                     candidate = _title_from_line(seg)
-                    if candidate and not LONG_HINTS.search(candidate) and not SHORT_HINTS.search(candidate):
+                    if candidate and not _is_category_heading_text(candidate):
                         title = candidate
                         continue
                 if seg != bl:
@@ -307,7 +327,7 @@ def parse_gemini_text(text: str) -> ParseReport:
                     candidate = _title_from_line(seg)
                     if candidate and not title and _looks_like_title(seg):
                         # only use as title if it doesn't look like metadata noise
-                        if not LONG_HINTS.search(candidate) and not SHORT_HINTS.search(candidate):
+                        if not _is_category_heading_text(candidate):
                             title = candidate
                             continue
                     if candidate and candidate != title:

@@ -1,4 +1,4 @@
-# CortesTURBO (v0.5b)
+# CortesTURBO (v0.6.5)
 
 Ferramenta local (Windows + Python + FFmpeg) para transformar um v?deo longo do YouTube em:
 - **Cortes longos (16:9)** com qualidade alta e propor??o original preservada
@@ -16,10 +16,99 @@ Ferramenta local (Windows + Python + FFmpeg) para transformar um v?deo longo do 
 
 ## O que h? de novo na v0.5b
 
+
 - Corre??o do **smart crop** nos Shorts (express?o do FFmpeg escapada e simplificada) ? resolve falha de renderiza??o dos shorts.
 - Modo `fast` n?o usa `copy` em shorts (preserva 9:16).
 - `bgm=off/none/false/0` agora desativa BGM corretamente (CLI/UI).
 - Vers?o marcada como **v0.5b** (refer?ncia para rollback).
+
+---
+
+## O que há de novo na v0.6.5
+- **Prompt do Ask Gemini melhorado:** texto em PT-BR corrigido (sem acentos corrompidos), regras fortes de título (45–75 caracteres, específico, curioso e honesto) e de descrição/contexto (2–4 frases prontas para publicação), mantendo o formato que o app interpreta.
+
+## O que há de novo na v0.6.4
+- **Correcao v0.6.4:** restaura o botão "Ver thumbnail" nos resultados, abrindo o frame capturado do vídeo (`thumb_base.png`).
+
+## O que há de novo na v0.6.3
+- **Correcao v0.6.3:** restaura `loadFiles()` no frontend e corrige o erro "loadFiles is not defined".
+
+## O que há de novo na v0.6.2
+- **Correcao v0.6.2:** a interface retoma automaticamente o job em execucao ao recarregar/abrir a pagina, mostra o progresso e o botao Cancelar job; resposta 409 de job ativo tambem reconecta ao job existente.
+
+- **Correcao v0.6.1:** corrige erro de JavaScript "eta is not defined" na tela de progresso (ETA/Decorrido).
+- **Executável pessoal `CortesTURBO.exe`** (lançador leve) para Windows: baixa e prepara os motores na primeira abertura e se atualiza sozinho pelos releases estáveis do GitHub.
+- Runtime Python relocável + `faster-whisper`/`ctranslate2`/PyAV/OpenCV/MediaPipe, FFmpeg/ffprobe, yt-dlp e modelo Whisper `small` pré-baixados em pastas gerenciadas.
+- **Dados do usuário** separados do programa em `Documentos\CortesTURBO` (`output`, `jobs`, `assets`), com importação opcional dos dados antigos do repositório sem apagar os originais.
+- Job ativo nunca é interrompido por atualização; falha ao atualizar o app faz rollback; sem internet o app usa a última instalação válida.
+- Instância única: abrir o `.exe` de novo com o app aberto apenas abre a interface existente.
+- Perfis de render (`quality`, `balanced`, `turbo`) e `--auto-hw` para escolher encoder de hardware disponível.
+
+---
+
+## Executável pronto (uso pessoal, Windows)
+
+1. Baixe `CortesTURBO.exe` no release estável mais recente em **Releases** do GitHub e dê duplo clique.
+2. Na primeira execução o `.exe` se copia para `%LOCALAPPDATA%\CortesTURBO\CortesTURBO.exe` e baixa o necessário (Python relocável, FFmpeg/ffprobe, yt-dlp, bibliotecas locais e modelo Whisper `small`). É preciso internet apenas nessa primeira preparação; acompanhe o progresso na janela inicial e depois use o ícone da bandeja.
+3. A interface abre automaticamente em `http://127.0.0.1:8000` (ou próxima porta livre). Para encerrar de verdade, use **Sair** no menu do ícone da bandeja.
+
+### Onde ficam os arquivos
+
+- **Dados e resultados (seus arquivos):** `Documentos\CortesTURBO\`
+  - `output\` — renders, clipes, thumbnails, manifests e exports.
+  - `jobs\` — prompts/respostas do Gemini e filas locais.
+  - `assets\musicas\` — músicas de fundo (BGM) locais.
+- **Programa, runtime e motores:** `%LOCALAPPDATA%\CortesTURBO\`
+  - `app\<versão>` — pacote do app daquela versão.
+  - `runtime\<id>` — Python relocável com as dependências locais.
+  - `engines\ffmpeg\...`, `engines\yt-dlp\...` — binários gerenciados.
+  - `models\whisper\` — modelos baixados pelo Whisper (`small` na primeira abertura; `medium` sob demanda).
+  - `state\state.json`, `logs\launcher.log` e `logs\server.log` — estado e diagnóstico.
+
+Atualizações e a importação nunca apagam `Documentos\CortesTURBO` (nem os dados antigos do repositório). Para trazer dados de uma instalação antiga do repositório sem remover os originais:
+
+```powershell
+"%LOCALAPPDATA%\CortesTURBO\CortesTURBO.exe" --import-data-from "C:\caminho\para\cortesgamerturbo"
+```
+
+Também é possível importar definindo `CORTES_IMPORT_DATA_FROM`; arquivos já existentes no destino são preservados (ignorados, nunca sobrescritos). A importação copia apenas `output\`, `jobs\` e `assets\` e mantém a origem intacta.
+
+### Atualização automática e modo offline
+
+- A cada abertura o lançador consulta `https://github.com/FelipePat/CortesTURBO/releases/latest/download/update.json` e aceita somente releases estáveis `vX.Y.Z` (nunca `main`, beta ou prerelease).
+- O lançador, o pacote do app, o runtime e os motores têm SHA-256/tamanho conferidos; downloads usam `.part` com retomada.
+- O yt-dlp é atualizado independentemente pelo release mais recente do projeto `yt-dlp/yt-dlp` (com `SHA2-256SUMS`); se falhar, a versão já instalada é mantida.
+- **Nunca atualiza com job ativo:** se o servidor atual estiver processando, o lançador apenas abre a interface existente. Se a nova versão do app ou o servidor falhar, o app volta para a versão anterior.
+- **Sem internet:** se já houver instalação válida, o app abre usando a última versão boa; só a primeira instalação exige conexão.
+- Opções de diagnóstico: `--no-update`, `--no-ytdlp-update`, `--no-browser`, `--no-ui`, `--no-tray`, `--manifest-url <url>`, `--verbose`.
+
+### Gerar build e publicar release (desenvolvimento)
+
+Requisitos: Windows, Python 3.12 e Git.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-build.txt
+
+# 1) Gera runtime Python relocável + dependências (primeira vez baixa ~1 GB de pacotes)
+python packaging\build_runtime.py --out-dir dist\runtime --cache-dir dist\cache
+
+# 2) Empacota o lançador em um .exe (onefile, sem console)
+pyinstaller --noconfirm --clean --distpath dist\launcher --workpath build\launcher packaging\cortes_launcher.spec
+
+# 3) Monta app.zip, CortesTURBO.exe, runtime-<id>.zip e update.json
+python packaging\build_release.py --version 0.6.5 --runtime-info dist\runtime\runtime-info.json --launcher-exe dist\launcher\CortesTURBO.exe --out-dir dist\release
+```
+
+Os arquivos gerados em `dist\release` (`CortesTURBO.exe`, `app.zip`, `runtime-<id>.zip` e `update.json`) são publicados como assets de um release estável. O workflow `.github/workflows/release.yml` faz isso automaticamente ao enviar uma tag no formato `vX.Y.Z`:
+
+```powershell
+git tag v0.6.5
+git push origin v0.6.5
+```
+
+O workflow roda os testes (`python -m pytest -q`), usa cache do runtime por hash de `requirements-runtime.txt` + `packaging/engine_sources.json`, publica o release como estável (não draft/prerelease) e valida a tag com regex `^v\d+\.\d+\.\d+$`. Fontes fixadas (URLs, SHA-256 e tamanhos) ficam em `packaging\engine_sources.json`; dependências do runtime em `requirements-runtime.txt` e ferramentas de build/teste em `requirements-build.txt`.
 
 ---
 
@@ -201,6 +290,16 @@ python -m cortes resume --manifest "output\<pasta_do_job>\manifest.json"
 python -m cortes thumbs --manifest "output\<pasta_do_job>\manifest.json"
 ```
 
+### Gerar copy YouTube (título + descrição) com Gemini API para um job existente
+```powershell
+python -m cortes enrich --manifest "output\<pasta_do_job>\manifest.json"
+```
+- Gera/atualiza título e descrição em `metadata.json` (`youtube`, `youtube_title`, `youtube_description`) e o resumo em `manifest.json`.
+- A criação de thumbnails continua **manual**: cada corte mantém `thumb_base.png` + `thumb_prompt.txt` (copie o prompt no Gemini com a imagem anexada, ou use `python -m cortes thumbs` para regerar os arquivos base).
+- Requer `GEMINI_API_KEY` no ambiente (ou nas variáveis de usuário do Windows).
+- Modelos configuráveis: `--text-model`, `--text-fallbacks` ou variáveis `GEMINI_MODEL`/`GEMINI_TEXT_MODEL`/`GEMINI_FALLBACK_MODELS`/`GEMINI_TEXT_FALLBACK_MODELS`. Se um modelo falhar (nome/quota), tenta os fallbacks e registra o erro em `metadata.json`/`manifest.json`.
+- Opções úteis: `--only L001,S002`, `--no-copy`, `--reuse-copy`.
+
 ---
 
 ## 6) Formato do texto do Gemini
@@ -259,12 +358,13 @@ Cada corte tamb?m gera `metadata.json`, `thumb_base.png` e `thumb_prompt.txt`.
 
 ## 9) Vers?o / rollback
 
-- Vers?o atual: **v0.5b**
-- Para marcar rollback no Git (tag):
+- Vers?o atual: **v0.6.5**
+- Releases estáveis usam tags `vX.Y.Z` (ex.: `v0.6.5`); tags antigas como `v0.5b` são apenas histórico. Para publicar a versão atual pelo workflow:
   ```powershell
-  git tag -a v0.5b -m "CortesTURBO v0.5b"
-  git push origin v0.5b
+  git tag v0.6.5
+  git push origin v0.6.5
   ```
+- O canal de atualização do executável ignora tags fora de `vX.Y.Z`, então rollback manual no GitHub deve usar um release estável anterior (ou baixar o `.exe` de um release estável anterior).
 
 ---
 

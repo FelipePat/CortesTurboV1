@@ -4,6 +4,7 @@ import random
 from pathlib import Path
 
 from ..config import RenderConfig
+from ..paths import resolve_bgm_dir
 
 
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}
@@ -18,7 +19,7 @@ def list_tracks(bgm_dir: Path) -> list[Path]:
 
 
 def pick_track(config: RenderConfig, seed: str = "") -> Path | None:
-    bgm_dir = Path(config.bgm_dir)
+    bgm_dir = resolve_bgm_dir(config.bgm_dir)
     tracks = list_tracks(bgm_dir)
     if not tracks:
         return None
