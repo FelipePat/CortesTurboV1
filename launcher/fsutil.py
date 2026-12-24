@@ -13,9 +13,17 @@ import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 USER_AGENT = "CortesTURBO-Updater/0.6"
 STABLE_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+ALLOWED_UPDATE_HOSTS = {
+    "github.com",
+    "objects.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+}
+MAX_FETCH_BYTES = 2 * 1024 * 1024  # 2 MB para manifestos/JSON/texto de update
 
 
 class DownloadError(RuntimeError):
@@ -24,6 +32,49 @@ class DownloadError(RuntimeError):
 
 class ManifestError(RuntimeError):
     pass
+
+
+def _normalize_allowed_hosts(allowed_hosts: set[str] | None) -> set[str]:
+    hosts = ALLOWED_UPDATE_HOSTS if allowed_hosts is None else set(allowed_hosts)
+    return {str(h or "").strip().lower() for h in hosts if str(h or "").strip()}
+
+
+def validate_update_url(
+    url: str,
+    *,
+    allowed_hosts: set[str] | None = None,
+    require_https: bool = True,
+    label: str = "URL",
+) -> str:
+    """Valida URL de manifesto/asset de update (fail-closed)."""
+    raw = str(url or "").strip()
+    if not raw:
+        raise DownloadError(f"{label} vazia.")
+    try:
+        parsed = urlparse(raw)
+    except Exception as e:  # noqa: BLE001
+        raise DownloadError(f"{label} inválida: {e}") from e
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise DownloadError(f"{label} sem host: {raw}")
+    if parsed.username or parsed.password:
+        raise DownloadError(f"{label} não pode conter credenciais: {raw}")
+    allowed = _normalize_allowed_hosts(allowed_hosts)
+    loopback = host in {"127.0.0.1", "localhost", "::1"}
+    # Loopback é permitido para testes locais/offline; nunca usado como canal real de update.
+    if not (host in allowed or loopback):
+        raise DownloadError(f"{label} com host não permitido: {host}")
+    if require_https:
+        if scheme == "https":
+            return raw
+        # Exceção estrita para testes locais: http só em loopback.
+        if scheme == "http" and loopback:
+            return raw
+        raise DownloadError(f"{label} deve usar HTTPS: {raw}")
+    if scheme not in {"http", "https"}:
+        raise DownloadError(f"{label} deve usar HTTP/HTTPS: {raw}")
+    return raw
 
 
 def normalize_version(value: Any) -> str:
@@ -83,7 +134,16 @@ def atomic_write_json(path: Path, data: Any) -> None:
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
-def fetch_text(url: str, *, timeout: float = 8.0, retries: int = 1) -> str:
+def fetch_text(
+    url: str,
+    *,
+    timeout: float = 8.0,
+    retries: int = 1,
+    max_bytes: int = MAX_FETCH_BYTES,
+    allowed_hosts: set[str] | None = None,
+    require_https: bool = True,
+) -> str:
+    safe_url = validate_update_url(url, allowed_hosts=allowed_hosts, require_https=require_https, label="URL de update")
     headers = {
         "User-Agent": USER_AGENT,
         "Cache-Control": "no-cache",
@@ -93,20 +153,47 @@ def fetch_text(url: str, *, timeout: float = 8.0, retries: int = 1) -> str:
     attempts = max(1, retries)
     for attempt in range(attempts):
         try:
-            req = urllib.request.Request(url, headers=headers)
+            req = urllib.request.Request(safe_url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise DownloadError(f"Resposta excede o limite de {max_bytes} bytes: {safe_url}")
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
                 charset = resp.headers.get_content_charset() or "utf-8"
                 return raw.decode(charset, errors="replace")
+        except DownloadError:
+            raise
         except Exception as e:  # noqa: BLE001
             last_error = e
             if attempt + 1 < attempts:
                 time.sleep(0.5 * (attempt + 1))
-    raise DownloadError(f"Falha ao buscar {url}: {last_error}")
+    raise DownloadError(f"Falha ao buscar {safe_url}: {last_error}")
 
 
-def fetch_json(url: str, *, timeout: float = 8.0, retries: int = 1) -> dict[str, Any]:
-    text = fetch_text(url, timeout=timeout, retries=retries)
+def fetch_json(
+    url: str,
+    *,
+    timeout: float = 8.0,
+    retries: int = 1,
+    max_bytes: int = MAX_FETCH_BYTES,
+    allowed_hosts: set[str] | None = None,
+    require_https: bool = True,
+) -> dict[str, Any]:
+    text = fetch_text(
+        url,
+        timeout=timeout,
+        retries=retries,
+        max_bytes=max_bytes,
+        allowed_hosts=allowed_hosts,
+        require_https=require_https,
+    )
     try:
         data = json.loads(text)
     except json.JSONDecodeError as e:
@@ -114,7 +201,6 @@ def fetch_json(url: str, *, timeout: float = 8.0, retries: int = 1) -> dict[str,
     if not isinstance(data, dict):
         raise ManifestError(f"JSON inválido em {url}: esperado objeto.")
     return data
-
 
 def _remove_file(path: Path) -> None:
     try:
@@ -152,8 +238,11 @@ def download_file(
     timeout: float = 30.0,
     chunk_size: int = 256 * 1024,
     resume: bool = True,
+    allowed_hosts: set[str] | None = None,
+    require_https: bool = True,
 ) -> Path:
     """Baixa para dest via .part com retomada, tamanho e SHA-256 opcionais."""
+    safe_url = validate_update_url(url, allowed_hosts=allowed_hosts, require_https=require_https, label="URL de download")
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and _valid_download(dest, expected_sha256, expected_size):
@@ -176,12 +265,10 @@ def download_file(
             headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
             if existing and resume:
                 headers["Range"] = f"bytes={existing}-"
-            req = urllib.request.Request(url, headers=headers)
+            req = urllib.request.Request(safe_url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 status = getattr(resp, "status", 200)
-                append = False
                 if existing and status == 206:
-                    append = True
                     total = expected_size or 0
                     content_range = resp.headers.get("Content-Range", "")
                     m = re.search(r"/(\d+)$", content_range)
@@ -189,14 +276,17 @@ def download_file(
                         total = int(m.group(1))
                     downloaded = existing
                     mode = "ab"
+                elif existing and status == 200:
+                    # Servidor ignorou Range: reinicia do zero.
+                    downloaded = 0
+                    length = resp.headers.get("Content-Length")
+                    total = int(length) if length and str(length).isdigit() else (expected_size or 0)
+                    mode = "wb"
                 else:
                     downloaded = 0
                     length = resp.headers.get("Content-Length")
-                    total = int(length) if length and length.isdigit() else (expected_size or 0)
+                    total = int(length) if length and str(length).isdigit() else (expected_size or 0)
                     mode = "wb"
-                if expected_size and total and total != int(expected_size):
-                    # Pode ser apenas o tamanho restante em um 206; validamos no final.
-                    pass
                 with part.open(mode) as out:
                     while True:
                         chunk = resp.read(chunk_size)
@@ -218,6 +308,7 @@ def download_file(
             if expected_size is not None:
                 actual_size = part.stat().st_size
                 if actual_size != int(expected_size):
+                    _remove_file(part)
                     raise DownloadError(
                         f"Tamanho inválido para {dest.name}: obtido {actual_size}, esperado {expected_size}"
                     )
@@ -225,11 +316,35 @@ def download_file(
             return dest
         except urllib.error.HTTPError as e:
             if e.code == 416 and part.exists():
-                # Range inválido: arquivo local pode já estar completo.
-                if _valid_download(part, expected_sha256, expected_size):
-                    os.replace(part, dest)
-                    return dest
-                _remove_file(part)
+                # Range inválido: só aceitar .part se houver prova forte (SHA/tamanho esperado).
+                remote_total = None
+                content_range = ""
+                try:
+                    content_range = e.headers.get("Content-Range", "") if e.headers else ""
+                except Exception:  # noqa: BLE001
+                    content_range = ""
+                m = re.search(r"/(\d+)$", str(content_range or ""))
+                if m:
+                    remote_total = int(m.group(1))
+                has_strong_proof = bool(expected_sha256) or (expected_size is not None)
+                if has_strong_proof and _valid_download(part, expected_sha256, expected_size):
+                    if remote_total is not None and expected_size is not None and remote_total != int(expected_size):
+                        _remove_file(part)
+                        last_error = DownloadError(
+                            f"Tamanho remoto ({remote_total}) difere do esperado ({expected_size}) para {dest.name}"
+                        )
+                    else:
+                        os.replace(part, dest)
+                        return dest
+                else:
+                    _remove_file(part)
+                    last_error = DownloadError(
+                        f"HTTP 416 para {dest.name}, mas o .part local não pôde ser validado com SHA/tamanho esperado."
+                    )
+                    if attempt + 1 < attempts:
+                        time.sleep(0.75 * (attempt + 1))
+                        continue
+                    break
             last_error = e
             if e.code in {400, 401, 403, 404}:
                 break
@@ -239,8 +354,7 @@ def download_file(
             last_error = e
         if attempt + 1 < attempts:
             time.sleep(0.75 * (attempt + 1))
-    raise DownloadError(f"Falha ao baixar {url}: {last_error}")
-
+    raise DownloadError(f"Falha ao baixar {safe_url}: {last_error}")
 
 def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
     """Extrai zip impedindo path traversal, caminhos absolutos e symlinks."""

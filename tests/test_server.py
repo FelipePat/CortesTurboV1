@@ -791,3 +791,73 @@ def test_api_resume_preserves_manifest_config_and_only_applies_explicit_override
         payload={"manifest": "output/job-resume/manifest.json", "bgm_volume_db": 99},
     )
     assert code == 400 and body.get("error")
+
+
+def test_job_state_reconciled_on_boot_and_active_endpoint(live_server):
+    base, httpd, thread, data_dir = live_server
+    # simula um manifest existente
+    output = data_dir / "output" / "video_teste"
+    output.mkdir(parents=True, exist_ok=True)
+    manifest = output / "manifest.json"
+    manifest.write_text(json.dumps({"job_id": "job123", "status": "running", "clips": {}}), encoding="utf-8")
+    # simula estado persistido de job em andamento
+    state = {
+        "schema": 1,
+        "updated_at": "2026-01-01T00:00:00Z",
+        "jobs": {
+            "job123": {
+                "job_id": "job123",
+                "status": "running",
+                "manifest": str(manifest),
+                "phase": "rendering",
+                "started_at": "2026-01-01T00:00:00Z",
+                "processed": 1,
+                "total": 3,
+            }
+        },
+    }
+    jobs_state = data_dir / "jobs" / "job_state.json"
+    jobs_state.parent.mkdir(parents=True, exist_ok=True)
+    jobs_state.write_text(json.dumps(state), encoding="utf-8")
+
+    # "reinicia" o servidor: recarrega estado sobre o mesmo DATA_DIR
+    with server._job_lock:
+        server._jobs.clear()
+    server._load_jobs_state()
+
+    status, _hdrs, body = _request(base, "/api/jobs/active")
+    assert status == 200
+    # endpoint retorna {"busy": bool, "job": {...}}; aceita também formato direto defensivamente
+    job = body.get("job") if isinstance(body.get("job"), dict) else body
+    assert body.get("busy") is True or job.get("status") == "interrupted"
+    assert job["job_id"] == "job123"
+    assert job["status"] == "interrupted"
+    assert job["manifest"] == str(manifest)
+    assert "interrompido" in (job.get("error") or "").lower() or job.get("phase") == "interrupted"
+
+    # manifest continua válido
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    assert data["job_id"] == "job123"
+
+
+def test_cleanup_orphan_temp_files_on_boot(live_server):
+    base, httpd, thread, data_dir = live_server
+    out = data_dir / "output" / "video_teste" / "shorts" / "001_clip"
+    out.mkdir(parents=True, exist_ok=True)
+    # temporários órfãos
+    tmp_mp4 = out / "001_clip.tmp.mp4"
+    tmp_audio = out / "clip.audio.tmp.wav"
+    tmp_ass = out / "subs.tmp.ass"
+    tmp_mp4.write_bytes(b"tmp")
+    tmp_audio.write_bytes(b"tmp")
+    tmp_ass.write_bytes(b"tmp")
+    # final não deve ser apagado
+    final_mp4 = out / "001_clip.mp4"
+    final_mp4.write_bytes(b"final")
+
+    removed = server._cleanup_orphan_temp_files(server.OUTPUT_DIR)
+    assert not tmp_mp4.exists()
+    assert not tmp_audio.exists()
+    assert not tmp_ass.exists()
+    assert final_mp4.exists()
+    assert str(tmp_mp4) in removed

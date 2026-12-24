@@ -59,13 +59,13 @@ def _make_fake_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
                 "engines": {
                     "ffmpeg": {
                         "version": "9.1",
-                        "url": "https://example.test/ffmpeg.zip",
+                        "url": "https://github.com/FelipePat/CortesTURBO/releases/download/engines/ffmpeg.zip",
                         "sha256": "d" * 64,
                         "size": 10,
                     },
                     "ytdlp": {
                         "version": "2026.12.12",
-                        "url": "https://example.test/yt-dlp.exe",
+                        "url": "https://github.com/FelipePat/CortesTURBO/releases/download/engines/yt-dlp.exe",
                         "sha256": "e" * 64,
                     },
                 },
@@ -88,7 +88,7 @@ def test_build_release_creates_assets_and_stable_manifest(tmp_path: Path, monkey
         engine_sources_path=sources,
         out_dir=out,
         min_launcher="0.5.0",
-        asset_base_url="https://example.test/releases/download/v{version}",
+        asset_base_url="https://github.com/FelipePat/CortesTURBO/releases/download/v{version}",
         notes="Notas de teste",
         app_root=repo,
     )
@@ -97,11 +97,11 @@ def test_build_release_creates_assets_and_stable_manifest(tmp_path: Path, monkey
     assert manifest["version"] == "0.6.0"
     assert manifest["tag"] == "v0.6.0"
     assert manifest["notes"] == "Notas de teste"
-    assert manifest["app"]["url"] == "https://example.test/releases/download/v0.6.0/app.zip"
-    assert manifest["runtime"]["url"] == "https://example.test/releases/download/v0.6.0/runtime-abcdef0123456789.zip"
+    assert manifest["app"]["url"] == "https://github.com/FelipePat/CortesTURBO/releases/download/v0.6.0/app.zip"
+    assert manifest["runtime"]["url"] == "https://github.com/FelipePat/CortesTURBO/releases/download/v0.6.0/runtime-abcdef0123456789.zip"
     assert manifest["runtime"]["id"] == "abcdef0123456789"
     assert manifest["launcher"]["version"] == "0.6.0"
-    assert manifest["launcher"]["url"] == "https://example.test/releases/download/v0.6.0/CortesTURBO.exe"
+    assert manifest["launcher"]["url"] == "https://github.com/FelipePat/CortesTURBO/releases/download/v0.6.0/CortesTURBO.exe"
     assert manifest["min_launcher"] == "0.5.0"
     assert manifest["engines"]["ffmpeg"]["version"] == "9.1"
     assert manifest["engines"]["ytdlp"]["version"] == "2026.12.12"
@@ -111,9 +111,9 @@ def test_build_release_creates_assets_and_stable_manifest(tmp_path: Path, monkey
     assert (out / "CortesTURBO.exe").read_bytes() == b"MZ-launcher-fake"
     written = json.loads((out / "update.json").read_text(encoding="utf-8"))
     assert written == manifest
-    validated = validate_manifest(written, manifest_url="https://example.test/update.json")
+    validated = validate_manifest(written, manifest_url="https://github.com/FelipePat/CortesTURBO/releases/download/v0.6.0/update.json")
     assert validated["version"] == "0.6.0"
-    assert validated["app"]["url"].startswith("https://example.test/")
+    assert validated["app"]["url"].startswith("https://github.com/")
 
     with zipfile.ZipFile(out / "app.zip") as zf:
         names = sorted(zf.namelist())

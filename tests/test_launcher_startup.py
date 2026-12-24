@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from launcher.app import StartupRunner
+from launcher.app import StartupRunner, finish_launcher_update
+from launcher.fsutil import sha256_file
 from launcher.engines import EngineError
 from launcher.paths import LauncherPaths
 from launcher.state import LauncherState
@@ -97,6 +98,7 @@ def test_prepare_rolls_back_app_when_engine_provision_fails(tmp_path: Path, monk
     manifest = {
         "schema": 1,
         "version": "0.2.0",
+        "min_launcher": "0.1.0",
         "app": {
             "url": "app.zip",
             "sha256": _sha(app_zip.read_bytes()),
@@ -135,6 +137,7 @@ def _serve_new_manifest(tmp_path: Path, serve_dir, version: str = "0.2.0") -> st
     manifest = {
         "schema": 1,
         "version": version,
+        "min_launcher": "0.1.0",
         "app": {"url": "app.zip", "sha256": _sha(app_zip.read_bytes()), "size": app_zip.stat().st_size},
     }
     (remote / "update.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -324,3 +327,131 @@ def test_prepare_raises_when_new_server_and_rollback_both_fail(tmp_path: Path, m
     loaded = LauncherState.load(paths.state_file)
     assert loaded.installed_version == "0.1.0"
     assert loaded.last_good_version == "0.1.0"
+
+
+def _reset_launcher_logger() -> None:
+    logger = logging.getLogger("cortes.launcher")
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        try:
+            h.close()
+        except Exception:
+            pass
+
+
+def test_finish_launcher_update_rejects_invalid_target(tmp_path: Path, monkeypatch) -> None:
+    _reset_launcher_logger()
+    install = tmp_path / "install"
+    data = tmp_path / "data"
+    for k, v in {
+        "CORTES_INSTALL_DIR": install,
+        "CORTES_DATA_DIR": data,
+        "CORTES_ENGINES_DIR": install / "engines",
+        "CORTES_MODELS_DIR": install / "models",
+        "CORTES_STATE_DIR": install / "state",
+        "CORTES_CACHE_DIR": install / "cache",
+        "CORTES_LOGS_DIR": install / "logs",
+    }.items():
+        monkeypatch.setenv(k, str(v))
+    paths = LauncherPaths.from_env()
+    paths.ensure()
+
+    source = tmp_path / "CortesTURBO.update.exe"
+    source.write_bytes(b"novo-binario")
+    target = tmp_path / "fora-do-lugar.exe"
+    target.write_bytes(b"original")
+
+    rc = finish_launcher_update(
+        0,
+        target,
+        [],
+        expected_sha256=sha256_file(source),
+        canonical_target=paths.launcher_exe,
+        source_exe=source,
+    )
+    assert rc != 0
+    assert target.read_bytes() == b"original"
+    assert not target.with_name(target.name + ".new").exists()
+    log = (paths.logs_dir / "launcher.log").read_text(encoding="utf-8", errors="replace")
+    assert "alvo não canônico" in log.lower() or "alvo nao canonico" in log.lower()
+
+
+def test_finish_launcher_update_rejects_hash_mismatch(tmp_path: Path, monkeypatch) -> None:
+    _reset_launcher_logger()
+    install = tmp_path / "install"
+    data = tmp_path / "data"
+    for k, v in {
+        "CORTES_INSTALL_DIR": install,
+        "CORTES_DATA_DIR": data,
+        "CORTES_ENGINES_DIR": install / "engines",
+        "CORTES_MODELS_DIR": install / "models",
+        "CORTES_STATE_DIR": install / "state",
+        "CORTES_CACHE_DIR": install / "cache",
+        "CORTES_LOGS_DIR": install / "logs",
+    }.items():
+        monkeypatch.setenv(k, str(v))
+    paths = LauncherPaths.from_env()
+    paths.ensure()
+
+    source = tmp_path / "CortesTURBO.update.exe"
+    source.write_bytes(b"novo-binario")
+    target = paths.launcher_exe
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"original")
+
+    rc = finish_launcher_update(
+        0,
+        target,
+        [],
+        expected_sha256="0" * 64,
+        canonical_target=paths.launcher_exe,
+        source_exe=source,
+    )
+    assert rc != 0
+    assert target.read_bytes() == b"original"
+    log = (paths.logs_dir / "launcher.log").read_text(encoding="utf-8", errors="replace")
+    assert "sha-256 divergente" in log.lower() or "sha256 divergente" in log.lower()
+
+
+def test_finish_launcher_update_applies_valid_hash_to_canonical_target(tmp_path: Path, monkeypatch) -> None:
+    _reset_launcher_logger()
+    install = tmp_path / "install"
+    data = tmp_path / "data"
+    for k, v in {
+        "CORTES_INSTALL_DIR": install,
+        "CORTES_DATA_DIR": data,
+        "CORTES_ENGINES_DIR": install / "engines",
+        "CORTES_MODELS_DIR": install / "models",
+        "CORTES_STATE_DIR": install / "state",
+        "CORTES_CACHE_DIR": install / "cache",
+        "CORTES_LOGS_DIR": install / "logs",
+    }.items():
+        monkeypatch.setenv(k, str(v))
+    paths = LauncherPaths.from_env()
+    paths.ensure()
+
+    source = tmp_path / "CortesTURBO.update.exe"
+    source.write_bytes(b"novo-binario")
+    target = paths.launcher_exe
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"original")
+
+    # Evita reabrir processo real no teste.
+    popen_calls = []
+    monkeypatch.setattr("launcher.app.subprocess.Popen", lambda *a, **k: popen_calls.append((a, k)) or type("P", (), {"pid": 1})())
+
+    rc = finish_launcher_update(
+        0,
+        target,
+        ["--no-ui"],
+        expected_sha256=sha256_file(source),
+        canonical_target=paths.launcher_exe,
+        source_exe=source,
+    )
+    assert rc == 0
+    assert target.read_bytes() == b"novo-binario"
+    assert not target.with_name(target.name + ".new").exists()
+    assert popen_calls
+    cmd = popen_calls[0][0][0]
+    assert str(target) == cmd[0]
+    assert cmd[1:] == ["--no-ui"]

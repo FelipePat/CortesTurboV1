@@ -10,6 +10,7 @@ from urllib.parse import urljoin
 
 from . import __version__ as LAUNCHER_VERSION
 from .fsutil import (
+    ALLOWED_UPDATE_HOSTS,
     DownloadError,
     ManifestError,
     download_file,
@@ -19,6 +20,7 @@ from .fsutil import (
     normalize_version,
     rmtree_safe,
     safe_extract_zip,
+    validate_update_url,
 )
 from .paths import LauncherPaths
 from .state import LauncherState
@@ -40,13 +42,23 @@ def _resolve_url(value: Any, base_url: str | None) -> str:
     return url
 
 
-def _normalize_asset(spec: Any, base_url: str | None, *, require_sha: bool = True) -> dict[str, Any] | None:
+def _normalize_asset(
+    spec: Any,
+    base_url: str | None,
+    *,
+    require_sha: bool = True,
+    allowed_hosts: set[str] | None = None,
+) -> dict[str, Any] | None:
     if not isinstance(spec, dict):
         return None
     out = dict(spec)
     out["url"] = _resolve_url(spec.get("url"), base_url)
     if not out["url"]:
         return None
+    try:
+        out["url"] = validate_update_url(out["url"], allowed_hosts=allowed_hosts, require_https=True, label="URL do manifesto/asset")
+    except DownloadError as e:
+        raise ManifestError(str(e)) from e
     sha = str(spec.get("sha256") or "").strip().lower()
     if require_sha and len(sha) != 64:
         raise ManifestError("Manifesto inválido: sha256 ausente ou malformado.")
@@ -61,9 +73,19 @@ def _normalize_asset(spec: Any, base_url: str | None, *, require_sha: bool = Tru
     return out
 
 
-def validate_manifest(data: Any, manifest_url: str | None = None) -> dict[str, Any]:
+def validate_manifest(
+    data: Any,
+    manifest_url: str | None = None,
+    *,
+    allowed_hosts: set[str] | None = None,
+) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ManifestError("Manifesto inválido.")
+    if manifest_url:
+        try:
+            manifest_url = validate_update_url(manifest_url, allowed_hosts=allowed_hosts, require_https=True, label="URL do manifesto")
+        except DownloadError as e:
+            raise ManifestError(str(e)) from e
     try:
         schema = int(data.get("schema") or 0)
     except (TypeError, ValueError):
@@ -75,15 +97,19 @@ def validate_manifest(data: Any, manifest_url: str | None = None) -> dict[str, A
     version = normalize_version(data.get("version"))
     if not is_stable_version(version):
         raise ManifestError(f"Versão não estável no manifesto: {data.get('version')!r}")
+    min_launcher = normalize_version(data.get("min_launcher") or "")
+    if not is_stable_version(min_launcher):
+        raise ManifestError("Manifesto sem min_launcher válido (fail-closed).")
     out = dict(data)
     out["version"] = version
+    out["min_launcher"] = min_launcher
 
-    app = _normalize_asset(data.get("app"), manifest_url, require_sha=True)
+    app = _normalize_asset(data.get("app"), manifest_url, require_sha=True, allowed_hosts=allowed_hosts)
     if not app:
         raise ManifestError("Manifesto sem pacote 'app'.")
     out["app"] = app
 
-    runtime = _normalize_asset(data.get("runtime"), manifest_url, require_sha=True) if data.get("runtime") else None
+    runtime = _normalize_asset(data.get("runtime"), manifest_url, require_sha=True, allowed_hosts=allowed_hosts) if data.get("runtime") else None
     if runtime is not None:
         runtime_id = str(runtime.get("id") or runtime["sha256"][:16]).strip()
         if not runtime_id:
@@ -93,7 +119,7 @@ def validate_manifest(data: Any, manifest_url: str | None = None) -> dict[str, A
     else:
         out.pop("runtime", None)
 
-    launcher = _normalize_asset(data.get("launcher"), manifest_url, require_sha=True) if data.get("launcher") else None
+    launcher = _normalize_asset(data.get("launcher"), manifest_url, require_sha=True, allowed_hosts=allowed_hosts) if data.get("launcher") else None
     if launcher is not None:
         launcher["version"] = normalize_version(launcher.get("version")) or version
         out["launcher"] = launcher
@@ -103,7 +129,7 @@ def validate_manifest(data: Any, manifest_url: str | None = None) -> dict[str, A
     engines_in = data.get("engines") if isinstance(data.get("engines"), dict) else {}
     engines_out: dict[str, Any] = {}
     for name in ("ffmpeg", "ytdlp"):
-        spec = _normalize_asset(engines_in.get(name), manifest_url, require_sha=True) if engines_in.get(name) else None
+        spec = _normalize_asset(engines_in.get(name), manifest_url, require_sha=True, allowed_hosts=allowed_hosts) if engines_in.get(name) else None
         if spec is not None:
             version_value = normalize_version(spec.get("version"))
             if not version_value:
@@ -115,13 +141,28 @@ def validate_manifest(data: Any, manifest_url: str | None = None) -> dict[str, A
     return out
 
 
-def fetch_update_manifest(url: str, *, timeout: float = 6.0) -> dict[str, Any]:
+def fetch_update_manifest(
+    url: str,
+    *,
+    timeout: float = 6.0,
+    allowed_hosts: set[str] | None = None,
+) -> dict[str, Any]:
+    # Permite loopback apenas quando o próprio manifesto é loopback (testes locais/offline).
+    # Em produção, manifestos/assets devem ser HTTPS em hosts permitidos (GitHub).
+    eff_hosts = set(ALLOWED_UPDATE_HOSTS) if allowed_hosts is None else set(allowed_hosts)
     try:
-        data = fetch_json(url, timeout=timeout, retries=1)
+        from urllib.parse import urlparse as _urlparse
+        host = (_urlparse(str(url or "")).hostname or "").strip().lower()
+        if host in {"127.0.0.1", "localhost", "::1"}:
+            eff_hosts.update({"127.0.0.1", "localhost", "::1"})
+    except Exception:
+        pass
+    try:
+        data = fetch_json(url, timeout=timeout, retries=1, allowed_hosts=eff_hosts, require_https=True)
     except (DownloadError, ManifestError) as e:
         raise UpdateError(str(e)) from e
     try:
-        return validate_manifest(data, manifest_url=url)
+        return validate_manifest(data, manifest_url=url, allowed_hosts=eff_hosts)
     except ManifestError as e:
         raise UpdateError(str(e)) from e
 
@@ -139,12 +180,16 @@ class AppUpdater:
         logger: logging.Logger | None = None,
         status_cb: Callable[[str], None] | None = None,
         progress_cb: Callable[[int, int], None] | None = None,
+        allowed_hosts: set[str] | None = None,
+        require_https: bool = True,
     ) -> None:
         self.paths = paths
         self.state = state
         self.log = logger or logging.getLogger("cortes.launcher")
         self.status_cb = status_cb or (lambda _msg: None)
         self.progress_cb = progress_cb
+        self.allowed_hosts = allowed_hosts
+        self.require_https = require_https
 
     def app_dir_for(self, version: str) -> Path:
         return self.paths.app_root / normalize_version(version)
@@ -182,6 +227,8 @@ class AppUpdater:
                 expected_sha256=spec.get("sha256"),
                 expected_size=spec.get("size"),
                 progress=self.progress_cb,
+                allowed_hosts=self.allowed_hosts,
+                require_https=self.require_https,
             )
         except DownloadError as e:
             raise UpdateError(f"Falha ao baixar o pacote do app: {e}") from e
@@ -273,6 +320,8 @@ def download_launcher_update(
     *,
     progress_cb: Callable[[int, int], None] | None = None,
     logger: logging.Logger | None = None,
+    allowed_hosts: set[str] | None = None,
+    require_https: bool = True,
 ) -> Path:
     spec = manifest.get("launcher")
     if not isinstance(spec, dict) or not spec.get("url"):
@@ -286,6 +335,8 @@ def download_launcher_update(
             expected_size=spec.get("size"),
             progress=progress_cb,
             retries=3,
+            allowed_hosts=allowed_hosts,
+            require_https=require_https,
         )
     except DownloadError as e:
         raise UpdateError(f"Falha ao baixar atualização do lançador: {e}") from e
@@ -295,9 +346,9 @@ def download_launcher_update(
 
 def min_launcher_compatible(manifest: dict[str, Any], current_version: str = LAUNCHER_VERSION) -> bool:
     minimum = normalize_version(manifest.get("min_launcher") or "")
-    if not minimum:
-        return True
+    if not minimum or not is_stable_version(minimum):
+        return False
     try:
         return not is_newer(minimum, current_version)
     except Exception:  # noqa: BLE001
-        return True
+        return False

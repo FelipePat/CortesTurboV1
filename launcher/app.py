@@ -105,11 +105,54 @@ def _args_after_finish_helper(argv: list[str]) -> list[str]:
     return list(argv)
 
 
-def finish_launcher_update(old_pid: int, target_path: Path, forwarded_args: list[str]) -> int:
-    """Executado pela cópia baixada (CortesTURBO.update.exe) após o processo antigo sair."""
+def finish_launcher_update(
+    old_pid: int,
+    target_path: Path,
+    forwarded_args: list[str],
+    *,
+    expected_sha256: str = "",
+    canonical_target: Path | None = None,
+    source_exe: Path | None = None,
+) -> int:
+    """Executado pela cópia baixada (CortesTURBO.update.exe) após o processo antigo sair.
+
+    Segurança (fail-closed): só substitui o alvo canônico do launcher e só quando o
+    SHA-256 do executável em execução confere com o hash esperado do manifesto verificado.
+    """
+    log = logging.getLogger("cortes.launcher")
+    if not log.handlers:
+        # helper pode rodar em processo separado; registra no launcher.log padrão.
+        try:
+            paths = LauncherPaths.from_env()
+            setup_logging(paths)
+            log = logging.getLogger("cortes.launcher")
+        except Exception:
+            pass
+
     wait_for_pid_exit(old_pid, timeout=45.0)
-    source = Path(sys.executable)
-    target = Path(target_path)
+    source = Path(source_exe or sys.executable).resolve()
+    target = Path(target_path).resolve()
+    canonical = Path(canonical_target).resolve() if canonical_target is not None else LauncherPaths.from_env().launcher_exe.resolve()
+    expected = str(expected_sha256 or "").strip().lower()
+
+    if target != canonical:
+        log.error("Atualização do launcher bloqueada: alvo não canônico (%s != %s).", target, canonical)
+        return 2
+    if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+        log.error("Atualização do launcher bloqueada: hash esperado ausente/inválido.")
+        return 2
+    try:
+        actual = sha256_file(source).lower()
+    except Exception as e:
+        log.error("Atualização do launcher bloqueada: falha ao calcular SHA-256 de %s: %s", source, e)
+        return 2
+    if actual != expected:
+        log.error("Atualização do launcher bloqueada: SHA-256 divergente (esperado=%s atual=%s).", expected, actual)
+        return 2
+    if not source.is_file():
+        log.error("Atualização do launcher bloqueada: executável de origem ausente: %s", source)
+        return 2
+
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".new")
     last_error: Exception | None = None
@@ -129,13 +172,16 @@ def finish_launcher_update(old_pid: int, target_path: Path, forwarded_args: list
                 pass
             time.sleep(0.5)
     if last_error is not None:
+        log.error("Atualização do launcher falhou ao copiar para %s: %s", target, last_error)
         return 1
+    log.info("Launcher atualizado com sucesso em %s (sha256=%s).", target, expected)
     try:
         flags: dict[str, Any] = {"cwd": str(target.parent), "close_fds": True}
         if os.name == "nt":
             flags["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen([str(target), *forwarded_args], **flags)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        log.error("Launcher atualizado mas falhou ao reabrir %s: %s", target, e)
         return 1
     return 0
 
@@ -285,11 +331,13 @@ class StartupRunner:
                         if os.name == "nt":
                             flags["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                         forwarded = list(getattr(self.args, "forwarded_args", []))
+                        expected_sha = str((manifest.get("launcher") or {}).get("sha256") or "").strip().lower()
                         cmd = [
                             str(new_exe),
                             "--finish-launcher-update",
                             str(os.getpid()),
                             str(self.paths.launcher_exe),
+                            expected_sha,
                             *forwarded,
                         ]
                         subprocess.Popen(cmd, **flags)
@@ -851,14 +899,15 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "--finish-launcher-update":
-        if len(raw_argv) < 3:
+        if len(raw_argv) < 4:
             return 2
         try:
             old_pid = int(raw_argv[1])
         except ValueError:
             return 2
         target = Path(raw_argv[2])
-        return finish_launcher_update(old_pid, target, raw_argv[3:])
+        expected_sha256 = str(raw_argv[3] or "").strip()
+        return finish_launcher_update(old_pid, target, raw_argv[4:], expected_sha256=expected_sha256)
 
     args = _parse_args(raw_argv)
     paths = LauncherPaths.from_env()

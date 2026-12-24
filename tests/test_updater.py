@@ -63,6 +63,8 @@ def _app_asset(base: str, path: Path, zip_name: str, *, sha_override: str | None
     }
 
 
+LOCAL = {"127.0.0.1", "localhost"}
+
 def test_ensure_app_updates_and_rolls_back(tmp_path: Path, monkeypatch, serve_dir) -> None:
     paths = _make_paths(tmp_path, monkeypatch)
     state = LauncherState.load(paths.state_file)
@@ -72,8 +74,8 @@ def test_ensure_app_updates_and_rolls_back(tmp_path: Path, monkeypatch, serve_di
 
     zip1 = remote / "app-0.1.0.zip"
     _write_app_zip(zip1, "0.1.0")
-    manifest1 = {"schema": 1, "version": "0.1.0", "app": _app_asset(base, zip1, zip1.name)}
-    updater = AppUpdater(paths, state, logger=logging.getLogger("test.updater"))
+    manifest1 = {"schema": 1, "version": "0.1.0", "min_launcher": "0.1.0", "app": _app_asset(base, zip1, zip1.name)}
+    updater = AppUpdater(paths, state, logger=logging.getLogger("test.updater"), allowed_hosts=LOCAL, require_https=False)
     app_dir, version, updated = updater.ensure_app(manifest1)
     assert updated and version == "0.1.0"
     assert app_dir == paths.app_root / "0.1.0"
@@ -91,7 +93,7 @@ def test_ensure_app_updates_and_rolls_back(tmp_path: Path, monkeypatch, serve_di
 
     zip2 = remote / "app-0.2.0.zip"
     _write_app_zip(zip2, "0.2.0")
-    manifest2 = {"schema": 1, "version": "0.2.0", "app": _app_asset(base, zip2, zip2.name)}
+    manifest2 = {"schema": 1, "version": "0.2.0", "min_launcher": "0.1.0", "app": _app_asset(base, zip2, zip2.name)}
     app_dir2, version2, updated2 = updater.ensure_app(manifest2)
     assert updated2 and version2 == "0.2.0"
     assert app_dir2 == paths.app_root / "0.2.0"
@@ -118,14 +120,15 @@ def test_ensure_app_failure_keeps_previous_install(tmp_path: Path, monkeypatch, 
     base, _ = serve_dir(remote)
     zip1 = remote / "app-0.1.0.zip"
     _write_app_zip(zip1, "0.1.0")
-    updater = AppUpdater(paths, state, logger=logging.getLogger("test.updater"))
-    updater.ensure_app({"schema": 1, "version": "0.1.0", "app": _app_asset(base, zip1, zip1.name)})
+    updater = AppUpdater(paths, state, logger=logging.getLogger("test.updater"), allowed_hosts={"127.0.0.1","localhost"}, require_https=False)
+    updater.ensure_app({"schema": 1, "version": "0.1.0", "min_launcher": "0.1.0", "app": _app_asset(base, zip1, zip1.name)})
     updater.confirm_active()
 
     # Hash inválido: não ativa nem altera estado.
     manifest_bad_sha = {
         "schema": 1,
         "version": "0.1.1",
+        "min_launcher": "0.1.0",
         "app": _app_asset(base, zip1, zip1.name, sha_override="f" * 64),
     }
     with pytest.raises(UpdateError):
@@ -138,7 +141,7 @@ def test_ensure_app_failure_keeps_previous_install(tmp_path: Path, monkeypatch, 
     broken = remote / "app-broken.zip"
     with zipfile.ZipFile(broken, "w") as zf:
         zf.writestr("README.txt", "sem app")
-    manifest_broken = {"schema": 1, "version": "0.1.2", "app": _app_asset(base, broken, broken.name)}
+    manifest_broken = {"schema": 1, "version": "0.1.2", "min_launcher": "0.1.0", "app": _app_asset(base, broken, broken.name)}
     with pytest.raises(UpdateError):
         updater.ensure_app(manifest_broken)
     assert state.installed_version == "0.1.0"
@@ -151,16 +154,17 @@ def test_launcher_update_helpers(tmp_path: Path, monkeypatch, serve_dir) -> None
     manifest = {
         "schema": 1,
         "version": "0.7.0",
-        "app": {"url": "app.zip", "sha256": "a" * 64},
-        "launcher": {"version": "0.7.0", "url": "CortesTURBO.exe", "sha256": "b" * 64, "size": 4},
         "min_launcher": "0.6.0",
+        "app": {"url": "https://github.com/FelipePat/CortesTURBO/releases/download/v0.7.0/app.zip", "sha256": "a" * 64},
+        "launcher": {"version": "0.7.0", "url": "CortesTURBO.exe", "sha256": "b" * 64, "size": 4},
     }
     assert launcher_update_available(manifest, "0.6.0")
     assert not launcher_update_available(manifest, "0.7.0")
     assert not launcher_update_available(manifest, "0.8.0")
     assert min_launcher_compatible(manifest, "0.6.0")
     assert not min_launcher_compatible({**manifest, "min_launcher": "0.6.1"}, "0.6.0")
-    assert min_launcher_compatible({"schema": 1}, "0.1.0")
+    assert not min_launcher_compatible({"schema": 1}, "0.1.0")  # fail-closed: min_launcher ausente
+    assert not min_launcher_compatible({**manifest, "min_launcher": "beta"}, "0.6.0")
 
     remote = tmp_path / "remote"
     remote.mkdir()
@@ -176,7 +180,7 @@ def test_launcher_update_helpers(tmp_path: Path, monkeypatch, serve_dir) -> None
             "size": len(exe_data),
         },
     }
-    downloaded = download_launcher_update(good, paths)
+    downloaded = download_launcher_update(good, paths, allowed_hosts={"127.0.0.1","localhost"}, require_https=False)
     assert downloaded == paths.install_dir / "CortesTURBO.update.exe"
     assert downloaded.read_bytes() == b"MZ-new"
 
@@ -185,4 +189,4 @@ def test_launcher_update_helpers(tmp_path: Path, monkeypatch, serve_dir) -> None
         "launcher": {**manifest["launcher"], "url": f"{base}/CortesTURBO.exe", "sha256": "0" * 64},
     }
     with pytest.raises(UpdateError):
-        download_launcher_update(bad, paths)
+        download_launcher_update(bad, paths, allowed_hosts={"127.0.0.1","localhost"}, require_https=False)

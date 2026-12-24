@@ -11,6 +11,7 @@ import secrets
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -167,9 +168,13 @@ def _is_busy() -> bool:
 def _active_job() -> dict | None:
     with _job_lock:
         running = [dict(j) for j in _jobs.values() if j.get("status") == "running"]
-    if not running:
+        if running:
+            job = max(running, key=lambda j: (str(j.get("started_at") or ""), str(j.get("job_id") or "")))
+            return _job_public(job)
+        interrupted = [dict(j) for j in _jobs.values() if j.get("status") == "interrupted" and str(j.get("manifest") or "")]
+    if not interrupted:
         return None
-    job = max(running, key=lambda j: (str(j.get("started_at") or ""), str(j.get("job_id") or "")))
+    job = max(interrupted, key=lambda j: (str(j.get("interrupted_at") or j.get("started_at") or ""), str(j.get("job_id") or "")))
     return _job_public(job)
 
 
@@ -205,6 +210,75 @@ def _health_payload(details: bool = False) -> dict:
 
 _job_lock = threading.Lock()
 _jobs: dict[str, dict] = {}
+_JOBS_STATE_PATH = None  # type: ignore[assignment]
+
+
+def _jobs_state_path() -> Path:
+    return DATA_DIR / "jobs" / "job_state.json"
+
+
+def _atomic_write_json_file(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _persist_jobs_state() -> None:
+    try:
+        with _job_lock:
+            snapshot = {jid: dict(job) for jid, job in _jobs.items()}
+        _atomic_write_json_file(_jobs_state_path(), {"schema": 1, "updated_at": now_iso(), "jobs": snapshot})
+    except Exception:
+        # persistência de estado não pode derrubar o servidor
+        pass
+
+
+def _load_jobs_state() -> None:
+    path = _jobs_state_path()
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    if not isinstance(jobs, dict):
+        return
+    loaded: dict[str, dict] = {}
+    for jid, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        j = dict(job)
+        if j.get("status") == "running":
+            j["status"] = "interrupted"
+            j["phase"] = "interrupted"
+            j["error"] = j.get("error") or "Servidor reiniciado durante o job. Use Retomar job para continuar."
+            j["interrupted_at"] = now_iso()
+            j["eta_sec"] = None
+        loaded[str(jid)] = j
+    with _job_lock:
+        _jobs.clear()
+        _jobs.update(loaded)
+
+
+def _cleanup_orphan_temp_files(root: Path | None = None) -> list[str]:
+    """Remove temporários órfãos de render (nunca MP4 finais/publicados)."""
+    base = OUTPUT_DIR if root is None else root
+    removed: list[str] = []
+    if not base.exists():
+        return removed
+    patterns = ["*.tmp.mp4", "*.tmp.wav", "*.tmp.ass", "*.audio.tmp.wav", "clip.audio.tmp.wav", "clip.subbed.tmp.mp4"]
+    for pat in patterns:
+        for p in base.rglob(pat):
+            try:
+                if p.is_file():
+                    p.unlink()
+                    removed.append(str(p))
+            except Exception:
+                pass
+    # limpa .tmp.json antigos de manifest/metadata só se muito óbvio? não: pode ser write em andamento de outro processo
+    return removed
 
 
 def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
@@ -507,6 +581,10 @@ def _start_job(target, *args) -> str:
             "current_clip": "",
         }
     clear_cancel()
+    _persist_jobs_state()
+
+    def _mark_persist():
+        progress_cb._last_persist = 0.0  # type: ignore[attr-defined]
 
     def progress_cb(update: dict) -> None:
         with _job_lock:
@@ -517,6 +595,12 @@ def _start_job(target, *args) -> str:
                 if k in update and update[k] is not None:
                     job[k] = update[k]
             _jobs[job_id] = job
+
+        # persistência throttled
+        now = time.time()
+        if now - getattr(progress_cb, "_last_persist", 0.0) >= 2.0 or str(update.get("phase") or "") in {"done", "failed", "cancelled"}:
+            progress_cb._last_persist = now  # type: ignore[attr-defined]
+            _persist_jobs_state()
 
     def worker():
         try:
@@ -536,6 +620,8 @@ def _start_job(target, *args) -> str:
                         if k in result:
                             job[k] = result[k]
                 _jobs[job_id] = job
+            _persist_jobs_state()
+            _cleanup_orphan_temp_files()
         except Exception as e:  # noqa: BLE001
             msg = str(e)
             if isinstance(e, JobError):
@@ -543,9 +629,13 @@ def _start_job(target, *args) -> str:
             with _job_lock:
                 job = _jobs.get(job_id, {})
                 if job.get("status") == "cancelled":
+                    _persist_jobs_state()
+                    _cleanup_orphan_temp_files()
                     return
                 job.update({"status": "failed", "error": msg[:1000], "phase": "failed", "eta_sec": None})
                 _jobs[job_id] = job
+            _persist_jobs_state()
+            _cleanup_orphan_temp_files()
 
     t = threading.Thread(target=worker, daemon=True, name=f"cortes-job-{job_id}")
     t.start()
@@ -1307,6 +1397,8 @@ def main(argv: list[str] | None = None) -> int:
     _paths.ensure_data_dirs()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    _load_jobs_state()
+    _cleanup_orphan_temp_files()
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)
     except OSError as e:
