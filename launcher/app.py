@@ -31,6 +31,7 @@ from .process import (
     get_health,
     http_json,
     open_browser,
+    process_image_path,
     request_shutdown,
     terminate_process,
     wait_for_pid_exit,
@@ -56,6 +57,21 @@ def _utc_now() -> str:
 
 def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False)) and hasattr(sys, "_MEIPASS")
+
+
+def _pid_is_our_runtime(pid: int, runtime_root: Path) -> bool:
+    """Confere se o PID ainda corresponde a um runtime Python deste CortesTURBO."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    image = process_image_path(pid)
+    if image is None:
+        return False
+    try:
+        image_s = os.path.normcase(str(Path(image).resolve()))
+        root_s = os.path.normcase(str(Path(runtime_root).resolve()))
+        return os.path.commonpath([image_s, root_s]) == root_s
+    except (OSError, ValueError):
+        return False
 
 
 def setup_logging(paths: LauncherPaths, *, verbose: bool = False, to_console: bool = False) -> logging.Logger:
@@ -432,17 +448,23 @@ class StartupRunner:
             time.sleep(0.2)
         pid = int(self.state.server_pid or 0)
         if pid > 0:
-            self.log.warning("Forçando encerramento do servidor ocioso PID %s", pid)
-            try:
-                if os.name == "nt":
-                    subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                else:
-                    os.kill(pid, 15)
-            except Exception as e:  # noqa: BLE001
-                self.log.warning("taskkill falhou: %s", e)
-            time.sleep(0.5)
-            if get_health(old_url, timeout=0.5) is None:
-                return "", False
+            if not _pid_is_our_runtime(pid, self.paths.runtime_root):
+                self.log.warning(
+                    "PID %s do servidor anterior não corresponde a um runtime deste CortesTURBO; não encerrando à força.",
+                    pid,
+                )
+            else:
+                self.log.warning("Forçando encerramento do servidor ocioso PID %s", pid)
+                try:
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    else:
+                        os.kill(pid, 15)
+                except Exception as e:  # noqa: BLE001
+                    self.log.warning("Falha ao encerrar o PID %s à força: %s", pid, e)
+                time.sleep(0.5)
+                if get_health(old_url, timeout=0.5) is None:
+                    return "", False
         self.log.warning("Servidor anterior não encerrou; mantendo-o em execução.")
         return old_url, False
 
@@ -812,6 +834,7 @@ def _make_tray_handlers(context: RuntimeContext) -> dict[str, Callable[[], None]
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="CortesTURBO", description="Lançador local do CortesTURBO.")
+    parser.add_argument("--version", action="version", version=f"CortesTURBO {__version__}")
     parser.add_argument("--manifest-url", default="", help="URL alternativa do update.json (debug)")
     parser.add_argument("--no-update", action="store_true", help="Não busca atualizações nesta execução")
     parser.add_argument("--no-ytdlp-update", action="store_true", help="Não busca yt-dlp mais novo nesta execução")

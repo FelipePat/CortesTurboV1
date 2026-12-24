@@ -238,23 +238,25 @@ class SingleInstance:
         self.name = name
         self._handle: Any = None
         self._owned = False
+        self._kernel32: Any = None
 
     def acquire(self) -> bool:
         if os.name != "nt":
             return True
         try:
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CreateMutexW.restype = ctypes.c_void_p
             kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
             handle = kernel32.CreateMutexW(None, False, self.name)
             if not handle:
                 return True
-            self._handle = handle
             ERROR_ALREADY_EXISTS = 183
-            if int(kernel32.GetLastError()) == ERROR_ALREADY_EXISTS:
-                kernel32.CloseHandle(ctypes.c_void_p(handle))
-                self._handle = None
+            if int(ctypes.get_last_error()) == ERROR_ALREADY_EXISTS:
+                kernel32.CloseHandle(handle)
                 return False
+            self._handle = handle
+            self._kernel32 = kernel32
             self._owned = True
             return True
         except Exception:  # noqa: BLE001
@@ -263,10 +265,15 @@ class SingleInstance:
     def release(self) -> None:
         if os.name == "nt" and self._handle:
             try:
-                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle))
+                kernel32 = self._kernel32
+                if kernel32 is None:
+                    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle(ctypes.c_void_p(self._handle))
             except Exception:  # noqa: BLE001
                 pass
         self._handle = None
+        self._kernel32 = None
         self._owned = False
 
     def __enter__(self) -> "SingleInstance":
@@ -275,6 +282,45 @@ class SingleInstance:
 
     def __exit__(self, exc_type, exc, tb) -> None:  # noqa: ANN001
         self.release()
+
+
+def process_image_path(pid: int) -> Path | None:
+    """Retorna o caminho da imagem executável do PID, ou None se indisponível."""
+    if pid <= 0:
+        return None
+    if os.name != "nt":
+        try:
+            return Path(os.readlink(f"/proc/{int(pid)}/exe")).resolve()
+        except OSError:
+            return None
+    try:
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool, ctypes.c_ulong]
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_bool
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None
+        try:
+            size = 32768
+            buf = ctypes.create_unicode_buffer(size)
+            length = ctypes.c_ulong(size)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(length)):
+                return None
+            value = buf.value
+            return Path(value).resolve() if value else None
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def wait_for_pid_exit(pid: int, timeout: float = 30.0) -> bool:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -575,3 +576,218 @@ def test_frontend_files_use_control_token_placeholder() -> None:
     assert server.TOKEN_PLACEHOLDER in html
     assert "cortes-control-token" in js
     assert "X-Cortes-Token" in js
+
+
+def _fetch_raw(base: str, path: str, headers: dict[str, str] | None = None):
+    req = Request(base + path, headers=dict(headers or {}))
+    try:
+        with urlopen(req, timeout=5) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+def test_serve_file_range_206_416_and_accept_ranges(live_server) -> None:
+    base, _httpd, _thread, data_dir = live_server
+    data = bytes(range(64))
+    (data_dir / "output" / "amostra.bin").write_bytes(data)
+
+    code, headers, body = _fetch_raw(base, "/output/amostra.bin")
+    assert code == 200
+    assert body == data
+    assert _header(headers, "Accept-Ranges") == "bytes"
+    assert _header(headers, "Content-Length") == "64"
+    assert _header(headers, "Content-Range") is None
+    assert _header(headers, "X-Content-Type-Options") == "nosniff"
+    assert "default-src 'self'" in (_header(headers, "Content-Security-Policy") or "")
+
+    code, headers, body = _fetch_raw(base, "/output/amostra.bin", {"Range": "bytes=0-15"})
+    assert code == 206
+    assert body == data[:16]
+    assert _header(headers, "Content-Range") == "bytes 0-15/64"
+    assert _header(headers, "Content-Length") == "16"
+    assert _header(headers, "Accept-Ranges") == "bytes"
+    assert _header(headers, "X-Content-Type-Options") == "nosniff"
+
+    code, headers, body = _fetch_raw(base, "/output/amostra.bin", {"Range": "bytes=10-"})
+    assert code == 206 and body == data[10:]
+    assert _header(headers, "Content-Range") == "bytes 10-63/64"
+    assert _header(headers, "Content-Length") == "54"
+
+    code, headers, body = _fetch_raw(base, "/output/amostra.bin", {"Range": "bytes=-16"})
+    assert code == 206 and body == data[-16:]
+    assert _header(headers, "Content-Range") == "bytes 48-63/64"
+
+    code, headers, body = _fetch_raw(base, "/output/amostra.bin", {"Range": "bytes=60-200"})
+    assert code == 206 and body == data[60:]
+    assert _header(headers, "Content-Range") == "bytes 60-63/64"
+
+    for invalid in (
+        "bytes=64-",
+        "bytes=10-5",
+        "bytes=-0",
+        "bytes=-",
+        "bytes=abc",
+        "bytes=0-1,4-5",
+        "items=0-15",
+    ):
+        code, headers, body = _fetch_raw(base, "/output/amostra.bin", {"Range": invalid})
+        assert code == 416, (invalid, code)
+        assert _header(headers, "Content-Range") == "bytes */64", invalid
+        assert _header(headers, "Accept-Ranges") == "bytes", invalid
+        assert _header(headers, "X-Content-Type-Options") == "nosniff", invalid
+
+
+def test_serve_file_range_preserves_download_header(live_server) -> None:
+    base, _httpd, _thread, data_dir = live_server
+    data = b"conteudo-para-download-com-range"
+    (data_dir / "output" / "video.mp4").write_bytes(data)
+
+    code, headers, body = _fetch_raw(base, "/output/video.mp4?download=1")
+    assert code == 200 and body == data
+    assert _header(headers, "Content-Disposition") == 'attachment; filename="video.mp4"'
+
+    code, headers, body = _fetch_raw(base, "/output/video.mp4?download=1", {"Range": "bytes=0-7"})
+    assert code == 206 and body == data[:8]
+    assert _header(headers, "Content-Disposition") == 'attachment; filename="video.mp4"'
+    assert _header(headers, "Content-Range") == f"bytes 0-7/{len(data)}"
+
+
+def test_serve_file_streams_chunks_without_read_bytes(live_server, monkeypatch) -> None:
+    base, _httpd, _thread, data_dir = live_server
+    data = bytes((i * 37) % 256 for i in range(10_000))
+    (data_dir / "output" / "grande.bin").write_bytes(data)
+    monkeypatch.setattr(server, "_STREAM_CHUNK", 4096)
+
+    def _fail_read_bytes(self):
+        raise AssertionError("read_bytes() não deve ser usado para servir arquivos comuns")
+
+    monkeypatch.setattr(Path, "read_bytes", _fail_read_bytes)
+    code, headers, body = _fetch_raw(base, "/output/grande.bin")
+    assert code == 200 and body == data
+    assert _header(headers, "Content-Length") == "10000"
+
+    code, headers, body = _fetch_raw(base, "/output/grande.bin", {"Range": "bytes=4000-9000"})
+    assert code == 206 and body == data[4000:9001]
+    assert _header(headers, "Content-Range") == "bytes 4000-9000/10000"
+
+
+def test_serve_file_empty_and_index_range(live_server) -> None:
+    base, _httpd, _thread, data_dir = live_server
+    (data_dir / "output" / "vazio.bin").write_bytes(b"")
+    code, headers, body = _fetch_raw(base, "/output/vazio.bin")
+    assert code == 200 and body == b"" and _header(headers, "Content-Length") == "0"
+    code, headers, _body = _fetch_raw(base, "/output/vazio.bin", {"Range": "bytes=0-0"})
+    assert code == 416 and _header(headers, "Content-Range") == "bytes */0"
+
+    code, headers, html = _fetch_raw(base, "/")
+    assert code == 200 and _header(headers, "Content-Length") == str(len(html))
+    total = len(html)
+    code, headers, part = _fetch_raw(base, "/", {"Range": "bytes=0-9"})
+    assert code == 206 and part == html[:10]
+    assert _header(headers, "Content-Range") == f"bytes 0-9/{total}"
+    assert _header(headers, "Cache-Control") == "no-store"
+
+
+def _wait_job_done(base: str, job_id: str, timeout: float = 5.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        code, _h, body = _request(base, f"/api/jobs/{job_id}")
+        if code == 200 and body.get("status") != "running":
+            return body
+        time.sleep(0.02)
+    raise AssertionError(f"Job {job_id} não terminou em {timeout}s")
+
+
+def test_api_resume_preserves_manifest_config_and_only_applies_explicit_overrides(live_server, monkeypatch) -> None:
+    base, _httpd, _thread, data_dir = live_server
+    job_dir = data_dir / "output" / "job-resume"
+    job_dir.mkdir(parents=True)
+    manifest = job_dir / "manifest.json"
+    cfg_dict = {
+        "profile": "custom",
+        "bgm_enabled": True,
+        "bgm_dir": "minhas/musicas",
+        "bgm_mode": "fixed",
+        "bgm_track": "tema.mp3",
+        "bgm_volume_db": -11.5,
+        "subs_enabled": True,
+        "subs_model": "small",
+        "short_crop": "left",
+        "short_crop_x": 0.3,
+        "smart_crop_enabled": False,
+        "video_encoder": "libx264",
+        "video_preset": "veryfast",
+        "video_crf": 21,
+        "margin_before": 1.25,
+        "margin_after": 2.75,
+        "thumbnails_enabled": False,
+    }
+    manifest.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "url": "https://www.youtube.com/watch?v=abc123",
+                "config": cfg_dict,
+                "clips": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured: list[dict] = []
+
+    def fake_run_job(job, **kwargs):
+        captured.append({"job": job, **kwargs})
+        return {"manifest": str(manifest), "processed": 0, "skipped": 0, "failed": 0, "total": 0}
+
+    monkeypatch.setattr(server, "run_job", fake_run_job)
+
+    code, _h, body = _post(base, "/api/resume", payload={"manifest": "output/job-resume/manifest.json"})
+    assert code == 202 and body.get("job_id")
+    done = _wait_job_done(base, body["job_id"])
+    assert done["status"] == "done"
+    cfg = captured[0]["config"]
+    for key, value in cfg_dict.items():
+        assert getattr(cfg, key) == value, key
+    assert captured[0]["force"] is False and captured[0]["retry_failed"] is False
+    assert captured[0]["only_ids"] is None
+    assert captured[0]["layout_root"] == manifest.parent
+
+    code, _h, body = _post(
+        base,
+        "/api/resume",
+        payload={
+            "manifest": "output/job-resume/manifest.json",
+            "only": "S001, L002",
+            "force": True,
+            "retry_failed": True,
+            "bgm_dir": "outra/pasta",
+            "bgm_volume_db": -6.0,
+            "subs_model": "medium",
+            "short_crop": "center",
+        },
+    )
+    assert code == 202
+    _wait_job_done(base, body["job_id"])
+    cfg2 = captured[1]["config"]
+    assert cfg2.bgm_dir == "outra/pasta"
+    assert cfg2.bgm_volume_db == -6.0
+    assert cfg2.subs_model == "medium"
+    assert cfg2.short_crop == "center"
+    # O resto continua vindo do manifest.
+    assert cfg2.bgm_enabled is True
+    assert cfg2.bgm_mode == "fixed"
+    assert cfg2.bgm_track == "tema.mp3"
+    assert cfg2.subs_enabled is True
+    assert cfg2.video_crf == 21
+    assert cfg2.margin_before == 1.25
+    assert cfg2.thumbnails_enabled is False
+    assert captured[1]["only_ids"] == {"S001", "L002"}
+    assert captured[1]["force"] is True and captured[1]["retry_failed"] is True
+
+    code, _h, body = _post(
+        base,
+        "/api/resume",
+        payload={"manifest": "output/job-resume/manifest.json", "bgm_volume_db": 99},
+    )
+    assert code == 400 and body.get("error")

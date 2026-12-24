@@ -5,6 +5,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import __version__
 from .config import RenderConfig
 from .models import VideoJob
 from .pipeline.queue import run_queue
@@ -15,6 +16,7 @@ from .utils.engines import ensure_managed_path
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cortes", description="Automação de cortes YouTube (longos 16:9 + shorts 9:16) a partir de resposta do Gemini.")
+    p.add_argument("--version", action="version", version=f"cortes {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("check", help="Verifica dependências locais (ffmpeg, ffprobe, yt-dlp)")
@@ -69,7 +71,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_batch.add_argument("--dry-run", action="store_true", help="Não renderiza")
     sp_batch.add_argument("--force", action="store_true", help="Refaz clipes concluídos")
     sp_batch.add_argument("--verbose", action="store_true", help="Log detalhado")
-    sp_batch.add_argument("--output", default=None, help="Pasta base de saída (default: Documentos\\CortesTURBO\\output)")
+    add_common_render_args(sp_batch)
 
     sp_resume = sub.add_parser("resume", help="Retoma um job existente pelo manifest.json")
     sp_resume.add_argument("--manifest", required=True, help="Caminho para manifest.json")
@@ -86,11 +88,11 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_resume.add_argument("--no-smart-crop", action="store_true")
     sp_resume.add_argument("--bgm", default="")
     sp_resume.add_argument("--no-bgm", action="store_true")
-    sp_resume.add_argument("--bgm-dir", default="assets/musicas")
-    sp_resume.add_argument("--bgm-volume-db", type=float, default=-20.0)
+    sp_resume.add_argument("--bgm-dir", default=None, help="Sobrescreve a pasta de músicas do manifest (default: preserva)")
+    sp_resume.add_argument("--bgm-volume-db", type=float, default=None, help="Sobrescreve o volume da música em dB (default: preserva)")
     sp_resume.add_argument("--subs", action="store_true")
     sp_resume.add_argument("--no-subs", action="store_true")
-    sp_resume.add_argument("--subs-model", default="auto")
+    sp_resume.add_argument("--subs-model", default=None, help="Sobrescreve o modelo de legenda (default: preserva)")
     sp_resume.add_argument("--no-thumbs", action="store_true")
 
     sp_thumbs = sub.add_parser("thumbs", help="Gera/rega thumbnails e prompts para clipes já renderizados")
@@ -273,7 +275,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_batch(args: argparse.Namespace) -> int:
-    cfg = RenderConfig()
+    cfg = _config_from_args(args)
     res = run_queue(Path(args.queue), output_base=_output_base(args), default_config=cfg, dry_run=bool(args.dry_run), force=bool(args.force), verbose=bool(args.verbose))
     print("\nResumo da fila:")
     print(json.dumps({"total_jobs": res["total_jobs"], "failed_jobs": res["failed_jobs"]}, ensure_ascii=False, indent=2))
@@ -301,8 +303,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         apply_render_profile(cfg, cfg.profile, auto_hw=True)
     if getattr(args, "short_crop", None):
         cfg.short_crop = str(args.short_crop)
-        if cfg.short_crop == "smart":
-            cfg.smart_crop_enabled = True
+        cfg.smart_crop_enabled = cfg.short_crop == "smart"
     if getattr(args, "crop_x", None) is not None:
         cfg.short_crop_x = float(args.crop_x)
     if getattr(args, "smart_crop", False):
@@ -314,11 +315,17 @@ def cmd_resume(args: argparse.Namespace) -> int:
             cfg.short_crop = "center"
     bgm = str(getattr(args, "bgm", "") or "").strip()
     if bgm:
-        cfg.bgm_enabled = True
-        if bgm.lower() == "random":
-            cfg.bgm_mode = "random"; cfg.bgm_track = ""
+        if bgm.lower() in {"off", "none", "disabled", "false", "0"}:
+            cfg.bgm_enabled = False
+            cfg.bgm_track = ""
         else:
-            cfg.bgm_mode = "fixed"; cfg.bgm_track = bgm
+            cfg.bgm_enabled = True
+            if bgm.lower() == "random":
+                cfg.bgm_mode = "random"
+                cfg.bgm_track = ""
+            else:
+                cfg.bgm_mode = "fixed"
+                cfg.bgm_track = bgm
     if getattr(args, "no_bgm", False):
         cfg.bgm_enabled = False
     if getattr(args, "bgm_dir", None):

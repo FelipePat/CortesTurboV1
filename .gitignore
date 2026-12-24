@@ -14,6 +14,11 @@ output/
 Thumbs.db
 /jobs/*.local.json
 
+# Segredos locais (nunca versionar; só o exemplo sem valores é versionável)
+.env
+.env.*
+!.env.example
+
 # Builds locais (PyInstaller, runtime e release)
 build/
 dist/

@@ -53,7 +53,7 @@ Evite rodar no HD externo (gera `dist\`/`build\` pesados e baixa ~1 GB de pacote
 ```powershell
 python packaging\build_runtime.py --out-dir dist\runtime --cache-dir dist\cache
 pyinstaller --noconfirm --clean --distpath dist\launcher --workpath build\launcher packaging\cortes_launcher.spec
-python packaging\build_release.py --version 1.0.0 --runtime-info dist\runtime\runtime-info.json --launcher-exe dist\launcher\CortesTURBO.exe --out-dir dist\release
+python packaging\build_release.py --version 0.6.5 --min-launcher 0.6.5 --runtime-info dist\runtime\runtime-info.json --launcher-exe dist\launcher\CortesTURBO.exe --out-dir dist\release
 ```
 
 > Atualize esta tabela quando a stack ou os comandos mudarem. Todos os comandos devem funcionar a partir da raiz do projeto, sem caminho absoluto.

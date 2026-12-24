@@ -7,7 +7,7 @@
 - **Atualizado em:** 2026-12-24
 - **Versão de partida:** v0.6.5 (branch local `sync/v0.6.5`, commit base `117c927` + docs do laudo/revisão)
 - **Versão alvo:** v1.0.0
-- **Próximo passo:** Fase 0 em andamento — T01/T02 concluídos pelo Dev (guardas de segurança, token de controle e testes em `tests/test_server.py`; aguardando homologação do QA). Próximas tarefas: T05 (`Range`), T07–T09 e T03–T04, conforme D1–D5. Baseline: `docs/qa/LAUDO-QA-2026-12-24.md` (REPROVADO) e `docs/REVISAO-TECNICA-2026-12-24.md`
+- **Próximo passo:** Fase 0 (em andamento) — T01/T02 concluídos (commit `b22794e`); T05/T07/T08/T09/T12 implementados nesta sessão (102 testes passando, `node --check frontend/app.js` ok), pendentes de commit/revisão. Próximo: T03/T04 (updater) e T06 (persistência do job), depois T11 e T10 (depende de D1). Decisões D1–D5 pendentes com o dono.
 
 ## Objetivo
 
@@ -105,14 +105,14 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 | T02 | [x] Token de controle por execução em todas as rotas mutantes (`hmac.compare_digest`), `shutdown` sempre autenticado, token efêmero injetado no HTML quando não há `CORTES_CONTROL_TOKEN`, frontend/launcher/testes enviando o header | P0-1 | P |
 | T03 | Updater: somente HTTPS + hosts permitidos (manifesto e assets), `min_launcher` fail-closed e explícito, limite de resposta em `fetch_text`/`fetch_json`, correção do HTTP 416 em `download_file` | P0-2, P2-1, ACH-11 | M |
 | T04 | `--finish-launcher-update`: alvo canônico + SHA-256 do executável em execução conferido, retorno ≠ 0 e log em divergência, escrita atômica | P0-3 | P |
-| T05 | `_serve_file` em streaming (blocos), `Accept-Ranges`, `Range` 206/416 e `Content-Range` | P1-3, ACH-05 | M |
+| T05 | [x] `_serve_file` em streaming (blocos), `Accept-Ranges`, `Range` 206/416 e `Content-Range` | P1-3, ACH-05 | M |
 | T06 | Job ativo persistido (`DATA_DIR/jobs/job_state.json` atômico), reconciliação no boot com `manifest.json`, UI oferece retomar, limpeza de temporários órfãos | P1-4 | M |
-| T07 | `.gitignore` com `.env`/`.env.*` (exceto `.env.example`), criar `.env.example` sem valores, `app.zip` sem `.env*` | P1-5, ACH-07, P2-18 | P |
-| T08 | `resume` (CLI e web) preserva `manifest["config"]`; só flags explícitas sobrescrevem | P1-6 | P |
+| T07 | [x] `.gitignore` com `.env`/`.env.*` (exceto `.env.example`), criar `.env.example` sem valores, `app.zip` sem `.env*` | P1-5, ACH-07, P2-18 | P |
+| T08 | [x] `resume` (CLI e web) preserva `manifest["config"]`; só flags explícitas sobrescrevem | P1-6 | P |
 | T09 | Versão única: flags `python -m cortes --version` e launcher `--version`; build falha se `cortes`/`launcher`/versão divergirem; HTML sem hard-code; fallback de `/` usa `__version__`; rodapé/poll coerentes | P1-7, ACH-13 | P |
 | T10 | Rastreabilidade Git/release (**depende de D1**): publicar `sync/v0.6.5` e integrar em `main`; tratar tags `v0.6.0`–`v0.6.5`; fluxo único oficial de release no README | P0-4, ACH-02, P3-13 | M |
 | T11 | Suíte mínima P1: dry-run de `run_job`, `build_cut_command`, rotas mutantes do servidor (CSRF/token), `ensure_app` rollback | P1-8, ACH-08 | M |
-| T12 | Launcher: `SingleInstance` com `use_last_error=True` + `ctypes.get_last_error()`; encerramento de órfão validando imagem/caminho do PID | P1-1, P1-2 | P |
+| T12 | [x] Launcher: `SingleInstance` com `use_last_error=True` + `ctypes.get_last_error()`; encerramento de órfão validando imagem/caminho do PID | P1-1, P1-2 | P |
 
 ### Fase 1 — Confiabilidade e cobertura de testes
 
@@ -193,6 +193,8 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 - **2026-12-24 — Documentos de governança criados pelo Criador** (`docs/BRIEFING.md`, `docs/ARQUITETURA.md`, `PLANO.md`, `AGENTS.md`) como parte da Fase 0; a revisão final de conteúdo (README/telas) é da Fase 3. Nenhum código-fonte, teste, README ou documento de `docs/qa/` foi alterado nesta etapa.
 - **2026-12-24 — T01/T02 implementados (Dev):** `server.py` valida `Host` loopback na porta do servidor em GET/POST/OPTIONS (403), exige em todo POST `Origin` loopback da mesma porta (403), `Sec-Fetch-Site` ausente ou `same-origin` (403 caso contrário), `Content-Type: application/json` (415) e `X-Cortes-Token` via `hmac.compare_digest` (403), inclusive em `/api/shutdown`; gera token efêmero (`secrets.token_urlsafe(32)`) quando `CORTES_CONTROL_TOKEN` não está no ambiente e injeta no HTML servido em `/` (meta `cortes-control-token`, placeholder `__CORTES_CONTROL_TOKEN__`), sem expor em `/health`, `/api/check`, logs ou erros; `frontend/app.js` lê o meta e envia o header em todo POST; `launcher/process.py` envia `Origin` no `shutdown`; CORS/ACAO só para origem loopback da mesma porta e com `Host` válido; headers `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` e CSP (`default-src 'self'`, `script-src 'self'`, `style-src 'self' 'unsafe-inline'`, `img-src 'self' data:`, sem origens externas/`unsafe-eval`); corpo > 2.500.000 bytes → 413 com `Connection: close`; JSON inválido/não-objeto → 400. Testes antigos adaptados + 22 novos em `tests/test_server.py` (82 passed).
 - **2026-12-24 — Toda mudança de escopo deve ser registrada aqui** e comunicada ao dono; itens de `docs/qa/` da rodada v0.6.5 não são editados.
+- **2026-12-24 — T01/T02 (commit `b22794e`):** guarda `Host`/`Origin`/`Content-Type`/`Sec-Fetch-Site`; token `X-Cortes-Token` (`hmac.compare_digest`) em todos os POSTs; token efêmero injetado no `index.html` quando sem `CORTES_CONTROL_TOKEN`; CORS só loopback mesma porta; limite 2,5 MB (413) e JSON inválido (400); headers de segurança.
+- **2026-12-24 — T05/T07/T08/T09/T12 (implementados, pendentes de commit):** `_serve_file` com streaming + `Range` 206/416; `.env`/`.env.*` ignorados (com `.env.example`) e `build_release.py` exclui `.env*`/docs/testes/jobs do `app.zip`; `resume` (CLI/API) preserva `manifest["config"]` e só sobrescreve flags explícitas; batch com paridade de overrides do run; `--version` em `cortes`/launcher; `build_release` exige `--min-launcher` explícito e falha em divergência de versão; index/health/fallback usam `__version__` (sem `v0.1`/hard-code); `SingleInstance` com `use_last_error`/`get_last_error` e encerramento de órfão só quando o PID pertence ao runtime do CortesTURBO. Evidência: `python -m pytest -q` → 102 passed; `node --check frontend/app.js` ok.
 
 ## Decisões pendentes
 

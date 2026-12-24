@@ -38,7 +38,10 @@ HOST = "127.0.0.1"
 PORT = 8000
 MAX_GEMINI_CHARS = 200_000
 MAX_BODY_BYTES = 2_500_000
+_STREAM_CHUNK = 1024 * 1024  # 1 MB por bloco ao servir arquivos
+_RANGE_BYTES_RE = re.compile(r"bytes=(\d*)-(\d*)", re.IGNORECASE)
 TOKEN_PLACEHOLDER = "__CORTES_CONTROL_TOKEN__"
+VERSION_PLACEHOLDER = "__CORTES_VERSION__"
 CSP_HEADER = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; media-src 'self'; connect-src 'self'; font-src 'self'; "
@@ -115,6 +118,34 @@ def _is_allowed_host(host: str, port: int) -> bool:
     return value in allowed
 
 
+def _parse_byte_range(value: str, total: int) -> tuple[int, int] | None:
+    """Interpreta um único intervalo 'bytes=início-fim' (fim inclusivo).
+
+    Retorna None para cabeçalho inválido, multi-range, unidade desconhecida ou
+    intervalo insatisfazível (start além do fim, fim antes do início, sufixo 0).
+    """
+    if total <= 0:
+        return None
+    match = _RANGE_BYTES_RE.fullmatch((value or "").strip())
+    if not match:
+        return None
+    start_raw, end_raw = match.group(1), match.group(2)
+    if not start_raw and not end_raw:
+        return None
+    if start_raw:
+        start = int(start_raw)
+        if start >= total:
+            return None
+        end = int(end_raw) if end_raw else total - 1
+        if end < start:
+            return None
+        return start, min(end, total - 1)
+    suffix = int(end_raw)
+    if suffix <= 0:
+        return None
+    return max(0, total - suffix), total - 1
+
+
 def _render_index_html(raw: bytes) -> bytes:
     try:
         text = raw.decode("utf-8")
@@ -123,6 +154,8 @@ def _render_index_html(raw: bytes) -> bytes:
     if TOKEN_PLACEHOLDER in text:
         token = html.escape(_CONTROL_TOKEN, quote=True)
         text = text.replace(TOKEN_PLACEHOLDER, token)
+    if VERSION_PLACEHOLDER in text:
+        text = text.replace(VERSION_PLACEHOLDER, html.escape(__version__, quote=True))
     return text.encode("utf-8")
 
 
@@ -282,34 +315,23 @@ def _safe_int(value, default: int, min_v: int, max_v: int, name: str) -> int:
     return v
 
 
-def _validate_common_payload(data: dict, *, require_gemini: bool) -> dict:
-    url = str(data.get("url") or "").strip()
-    source_file = str(data.get("source_file") or "").strip()
-    gemini_text = str(data.get("gemini_text") or "")
-    only = str(data.get("only") or "all").strip().lower() or "all"
+def _apply_config_payload(data: dict, cfg: RenderConfig) -> RenderConfig:
+    """Aplica somente overrides explícitos do payload sobre ``cfg``.
 
-    if not url and not source_file:
-        raise ValueError("Informe a URL do YouTube ou um source_file local.")
-    if url and not _is_youtube_url(url):
-        raise ValueError("URL inválida. Use um link do YouTube (watch, shorts ou youtu.be).")
-    if source_file:
-        sf = Path(source_file).expanduser()
-        if not sf.exists() or not sf.is_file():
-            raise ValueError("source_file não encontrado no disco.")
-    if require_gemini and not gemini_text.strip():
-        raise ValueError("gemini_text é obrigatório.")
-    if len(gemini_text) > MAX_GEMINI_CHARS:
-        raise ValueError(f"gemini_text muito grande (máx. {MAX_GEMINI_CHARS} caracteres).")
-    if only not in {"all", "long", "short"}:
-        raise ValueError("only deve ser all, long ou short.")
-
-    cfg = RenderConfig()
+    Campos ausentes preservam o valor atual de ``cfg`` (importante para
+    ``/api/resume``, que parte do ``manifest["config"]``).
+    """
     from cortes.config import apply_render_profile, SUPPORTED_PROFILES
-    profile = str(data.get("profile") or cfg.profile).strip().lower() or cfg.profile
-    if profile not in SUPPORTED_PROFILES:
-        raise ValueError("profile deve ser quality, balanced, turbo ou custom.")
+
+    explicit_profile = data.get("profile")
     auto_hw = bool(data.get("auto_hw"))
-    apply_render_profile(cfg, profile, auto_hw=auto_hw)
+    if explicit_profile is not None and str(explicit_profile).strip():
+        profile = str(explicit_profile).strip().lower()
+        if profile not in SUPPORTED_PROFILES:
+            raise ValueError("profile deve ser quality, balanced, turbo ou custom.")
+        apply_render_profile(cfg, profile, auto_hw=auto_hw)
+    elif auto_hw:
+        apply_render_profile(cfg, cfg.profile, auto_hw=True)
     cfg.margin_before = _safe_float(data.get("margin_before"), cfg.margin_before, 0.0, 10.0, "margin_before")
     cfg.margin_after = _safe_float(data.get("margin_after"), cfg.margin_after, 0.0, 10.0, "margin_after")
     mode = str(data.get("mode") or cfg.mode).strip().lower()
@@ -325,12 +347,15 @@ def _validate_common_payload(data: dict, *, require_gemini: bool) -> dict:
         cfg.profile = "custom"
     if data.get("video_crf") is not None and data.get("video_crf") != "":
         cfg.video_crf = _safe_int(data.get("video_crf"), cfg.video_crf, 0, 51, "video_crf")
-        cfg.profile = "custom" 
+        cfg.profile = "custom"
 
+    short_crop_explicit = bool(data.get("short_crop"))
     short_crop = str(data.get("short_crop") or cfg.short_crop).strip().lower()
     if short_crop not in {"center", "left", "right", "custom", "smart"}:
         raise ValueError("short_crop inválido.")
     cfg.short_crop = short_crop
+    if short_crop_explicit and short_crop != "smart":
+        cfg.smart_crop_enabled = False
     cfg.short_crop_x = _safe_float(data.get("crop_x"), cfg.short_crop_x, 0.0, 1.0, "crop_x")
 
     if bool(data.get("smart_crop")) or short_crop == "smart":
@@ -356,20 +381,47 @@ def _validate_common_payload(data: dict, *, require_gemini: bool) -> dict:
                 cfg.bgm_track = bgm
     if bool(data.get("no_bgm")):
         cfg.bgm_enabled = False
-    cfg.bgm_dir = str(data.get("bgm_dir") or cfg.bgm_dir)
+    if data.get("bgm_dir"):
+        cfg.bgm_dir = str(data.get("bgm_dir"))
     cfg.bgm_volume_db = _safe_float(data.get("bgm_volume_db"), cfg.bgm_volume_db, -60.0, 0.0, "bgm_volume_db")
 
     if bool(data.get("subs")):
         cfg.subs_enabled = True
     if bool(data.get("no_subs")):
         cfg.subs_enabled = False
-    cfg.subs_model = str(data.get("subs_model") or cfg.subs_model).strip() or "auto"
+    if data.get("subs_model"):
+        cfg.subs_model = str(data.get("subs_model")).strip() or cfg.subs_model
 
     if "no_thumbs" in data:
         cfg.thumbnails_enabled = not bool(data.get("no_thumbs"))
     cfg.thumb_candidates = _safe_int(data.get("thumb_candidates"), cfg.thumb_candidates, 1, 10, "thumb_candidates")
     cfg.thumb_offset_sec = _safe_float(data.get("thumb_offset"), cfg.thumb_offset_sec, 0.0, 30.0, "thumb_offset")
     cfg.thumb_step_sec = _safe_float(data.get("thumb_step"), cfg.thumb_step_sec, 0.5, 30.0, "thumb_step")
+    return cfg
+
+
+def _validate_common_payload(data: dict, *, require_gemini: bool) -> dict:
+    url = str(data.get("url") or "").strip()
+    source_file = str(data.get("source_file") or "").strip()
+    gemini_text = str(data.get("gemini_text") or "")
+    only = str(data.get("only") or "all").strip().lower() or "all"
+
+    if not url and not source_file:
+        raise ValueError("Informe a URL do YouTube ou um source_file local.")
+    if url and not _is_youtube_url(url):
+        raise ValueError("URL inválida. Use um link do YouTube (watch, shorts ou youtu.be).")
+    if source_file:
+        sf = Path(source_file).expanduser()
+        if not sf.exists() or not sf.is_file():
+            raise ValueError("source_file não encontrado no disco.")
+    if require_gemini and not gemini_text.strip():
+        raise ValueError("gemini_text é obrigatório.")
+    if len(gemini_text) > MAX_GEMINI_CHARS:
+        raise ValueError(f"gemini_text muito grande (máx. {MAX_GEMINI_CHARS} caracteres).")
+    if only not in {"all", "long", "short"}:
+        raise ValueError("only deve ser all, long ou short.")
+
+    cfg = _apply_config_payload(data, RenderConfig())
 
     return {
         "url": url,
@@ -674,24 +726,74 @@ class Handler(BaseHTTPRequestHandler):
         if not path.exists() or not path.is_file():
             return _error(self, 404, "Arquivo não encontrado.")
         try:
-            is_index = path.resolve() == (FRONTEND_DIR / "index.html").resolve()
-        except Exception:
-            is_index = False
+            resolved = path.resolve()
+            is_index = resolved == (FRONTEND_DIR / "index.html").resolve()
+            total = resolved.stat().st_size
+        except OSError:
+            return _error(self, 404, "Arquivo não encontrado.")
         ctype, _ = mimetypes.guess_type(str(path))
         ctype = ctype or "application/octet-stream"
-        data = path.read_bytes()
+        rendered_index: bytes | None = None
         if is_index:
-            data = _render_index_html(data)
+            try:
+                rendered_index = _render_index_html(resolved.read_bytes())
+            except OSError:
+                return _error(self, 404, "Arquivo não encontrado.")
+            total = len(rendered_index)
             ctype = "text/html; charset=utf-8"
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        if is_index:
-            self.send_header("Cache-Control", "no-store")
-        if download:
-            self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
-        self.end_headers()
-        self.wfile.write(data)
+
+        range_header = (self.headers.get("Range") or "").strip()
+        partial = False
+        start, end = 0, max(0, total - 1)
+        if range_header:
+            parsed = _parse_byte_range(range_header, total)
+            if parsed is None:
+                self.send_response(416)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end = parsed
+            partial = True
+        length = (end - start + 1) if partial else total
+
+        source = None
+        if rendered_index is None:
+            try:
+                source = resolved.open("rb")
+                source.seek(start)
+            except OSError:
+                return _error(self, 404, "Arquivo não encontrado.")
+        try:
+            self.send_response(206 if partial else 200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            if is_index:
+                self.send_header("Cache-Control", "no-store")
+            if download:
+                self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+            self.end_headers()
+            if rendered_index is not None:
+                view = memoryview(rendered_index)[start:end + 1] if partial else memoryview(rendered_index)
+                for offset in range(0, len(view), _STREAM_CHUNK):
+                    self.wfile.write(view[offset:offset + _STREAM_CHUNK])
+                return
+            remaining = length
+            while remaining > 0:
+                chunk = source.read(min(_STREAM_CHUNK, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        except (ConnectionError, TimeoutError, OSError):
+            self.close_connection = True
+        finally:
+            if source is not None:
+                source.close()
 
     def do_GET(self) -> None:  # noqa: N802
         if not self._host_valid():
@@ -812,7 +914,7 @@ class Handler(BaseHTTPRequestHandler):
             index = FRONTEND_DIR / "index.html"
             if index.exists():
                 return self._serve_file(index)
-            return _json_response(self, 200, {"ok": True, "service": "CortesTURBO local", "version": "v0.1"})
+            return _json_response(self, 200, {"ok": True, "service": "CortesTURBO local", "version": __version__})
 
         if path.startswith("/output/"):
             try:
@@ -921,6 +1023,10 @@ class Handler(BaseHTTPRequestHandler):
             for k, v in cfg_dict.items():
                 if hasattr(cfg, k):
                     setattr(cfg, k, v)
+            try:
+                cfg = _apply_config_payload(data, cfg)
+            except ValueError as e:
+                return _error(self, 400, str(e))
             # simple overrides
             only_ids = {s.strip() for s in str(data.get("only") or "").split(",") if s.strip()} or None
             job = VideoJob(
