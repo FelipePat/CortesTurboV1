@@ -69,11 +69,12 @@ def get_health(base_url: str, timeout: float = 1.5) -> dict[str, Any] | None:
 
 
 def request_shutdown(base_url: str, token: str, timeout: float = 3.0) -> bool:
+    origin = base_url.rstrip("/")
     code, data = http_json(
-        base_url.rstrip("/") + "/api/shutdown",
+        origin + "/api/shutdown",
         method="POST",
         timeout=timeout,
-        headers={"X-Cortes-Token": token or ""},
+        headers={"X-Cortes-Token": token or "", "Origin": origin},
         payload={},
     )
     if code == 409:

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 import pytest
@@ -14,6 +14,21 @@ import server
 from cortes import __version__
 from cortes.utils.deps import DepStatus
 
+TEST_TOKEN = "token-controle-teste"
+MUTATING_ROUTES = [
+    "/api/parse",
+    "/api/run",
+    "/api/resume",
+    "/api/cancel",
+    "/api/thumbs",
+    "/api/ai-enrich",
+    "/api/youtube-copy",
+    "/api/open-path",
+    "/api/delete-clip",
+    "/api/shutdown",
+]
+_DEFAULT = object()
+
 
 @pytest.fixture
 def live_server(tmp_path: Path, monkeypatch):
@@ -21,7 +36,11 @@ def live_server(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("CORTES_DATA_DIR", str(data_dir))
     for key in ("CORTES_ASSETS_DIR", "CORTES_BGM_DIR", "CORTES_FRONTEND_DIR"):
         monkeypatch.delenv(key, raising=False)
+    saved_token = server._CONTROL_TOKEN
+    saved_ephemeral = server._CONTROL_TOKEN_EPHEMERAL
+    monkeypatch.setenv("CORTES_CONTROL_TOKEN", TEST_TOKEN)
     server._refresh_paths(data_dir=str(data_dir))
+    server._init_control_token()
     server._paths.ensure_data_dirs()
     server.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     server.JOBS_DIR.mkdir(parents=True, exist_ok=True)
@@ -40,10 +59,29 @@ def live_server(tmp_path: Path, monkeypatch):
             httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+        server._CONTROL_TOKEN = saved_token
+        server._CONTROL_TOKEN_EPHEMERAL = saved_ephemeral
 
 
-def _request(base: str, path: str, *, method: str = "GET", headers: dict[str, str] | None = None, payload: dict | None = None):
-    data = None
+def _header(headers: dict[str, str], name: str) -> str | None:
+    target = name.lower()
+    for key, value in headers.items():
+        if key.lower() == target:
+            return value
+    return None
+
+
+def _request(
+    base: str,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    payload: dict | None = None,
+    raw: bytes | None = None,
+    text: bool = False,
+):
+    data = raw
     req_headers = dict(headers or {})
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
@@ -51,11 +89,41 @@ def _request(base: str, path: str, *, method: str = "GET", headers: dict[str, st
     req = Request(base + path, data=data, headers=req_headers, method=method)
     try:
         with urlopen(req, timeout=5) as resp:
-            raw = resp.read()
-            return resp.status, dict(resp.headers), json.loads(raw.decode("utf-8")) if raw else {}
+            body = resp.read()
+            status = resp.status
+            hdrs = dict(resp.headers)
     except HTTPError as e:
-        raw = e.read()
-        return e.code, dict(e.headers), json.loads(raw.decode("utf-8")) if raw else {}
+        body = e.read()
+        status = e.code
+        hdrs = dict(e.headers)
+    if text:
+        return status, hdrs, body.decode("utf-8", errors="replace")
+    return status, hdrs, json.loads(body.decode("utf-8")) if body else {}
+
+
+def _post(
+    base: str,
+    path: str,
+    *,
+    payload: dict | None = None,
+    token: str | None = TEST_TOKEN,
+    origin=_DEFAULT,
+    content_type: str | None = "application/json",
+    extra_headers: dict[str, str] | None = None,
+):
+    headers: dict[str, str] = {}
+    if origin is _DEFAULT:
+        headers["Origin"] = base
+    elif origin is not None:
+        headers["Origin"] = origin
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    if token is not None:
+        headers["X-Cortes-Token"] = token
+    if extra_headers:
+        headers.update(extra_headers)
+    raw = json.dumps({} if payload is None else payload).encode("utf-8")
+    return _request(base, path, method="POST", headers=headers, raw=raw)
 
 
 def test_health_reflects_service_and_engines(live_server, monkeypatch) -> None:
@@ -64,7 +132,7 @@ def test_health_reflects_service_and_engines(live_server, monkeypatch) -> None:
     origin = f"http://127.0.0.1:{httpd.server_address[1]}"
     code, headers, body = _request(base, "/health", headers={"Origin": origin})
     assert code == 200
-    assert headers.get("Access-Control-Allow-Origin") == origin
+    assert _header(headers, "Access-Control-Allow-Origin") == origin
     assert body["ok"] is True
     assert body["service"] == "cortes-turbo"
     assert body["version"] == __version__
@@ -76,7 +144,7 @@ def test_health_reflects_service_and_engines(live_server, monkeypatch) -> None:
 
     # Origin de outra porta não recebe CORS liberado.
     code2, headers2, body2 = _request(base, "/health", headers={"Origin": "http://127.0.0.1:9999"})
-    assert code2 == 200 and "Access-Control-Allow-Origin" not in headers2
+    assert code2 == 200 and _header(headers2, "Access-Control-Allow-Origin") is None
     assert body2["service"] == "cortes-turbo"
 
 
@@ -108,22 +176,30 @@ def test_health_details_and_api_check(live_server, monkeypatch) -> None:
     assert body["optional"][0]["ok"] is True
 
 
-def test_shutdown_requires_token_and_idle(live_server, monkeypatch) -> None:
+def test_shutdown_requires_token_and_idle(live_server) -> None:
     base, _httpd, thread, _data = live_server
-    monkeypatch.setenv("CORTES_CONTROL_TOKEN", "segredo-local")
 
-    code, _h, body = _request(base, "/api/shutdown", method="POST", headers={"X-Cortes-Token": "errado"}, payload={})
+    code, _h, body = _post(base, "/api/shutdown", token="errado")
     assert code == 403 and body.get("error")
     assert thread.is_alive()
 
+    code, _h, body = _post(base, "/api/shutdown", token=None)
+    assert code == 403 and body.get("error")
+    assert thread.is_alive()
+
+    for bad_origin in (None, "http://evil.example"):
+        code, _h, body = _post(base, "/api/shutdown", origin=bad_origin)
+        assert code == 403 and body.get("error"), (bad_origin, code, body)
+        assert thread.is_alive()
+
     server._jobs["job-1"] = {"job_id": "job-1", "status": "running"}
-    code, _h, body = _request(base, "/api/shutdown", method="POST", headers={"X-Cortes-Token": "segredo-local"}, payload={})
+    code, _h, body = _post(base, "/api/shutdown")
     assert code == 409
     assert "job" in body.get("error", "").lower()
     assert thread.is_alive()
 
     server._jobs["job-1"]["status"] = "cancelled"
-    code, _h, body = _request(base, "/api/shutdown", method="POST", headers={"X-Cortes-Token": "segredo-local"}, payload={})
+    code, _h, body = _post(base, "/api/shutdown")
     assert code == 200 and body["ok"] is True
     thread.join(timeout=5)
     assert not thread.is_alive()
@@ -162,7 +238,7 @@ def test_active_job_endpoint_and_cancel(live_server, monkeypatch) -> None:
     assert body["job"]["phase"] == "rendering"
     assert body["job"]["current_clip"] == "S002"
 
-    code, _h, body = _request(base, "/api/cancel", method="POST", payload={})
+    code, _h, body = _post(base, "/api/cancel", payload={})
     assert code == 200 and body["ok"] is True
     assert killed == [True]
     assert server._jobs["abc123def456"]["status"] == "cancelled"
@@ -194,3 +270,308 @@ def test_data_paths_respect_data_dir(live_server) -> None:
     assert outside.exists()
     assert server._safe_delete_path(manifest) is True
     assert not manifest.exists()
+
+
+@pytest.mark.parametrize("path", MUTATING_ROUTES)
+def test_all_mutating_routes_reject_missing_or_wrong_token(live_server, path: str) -> None:
+    base, _httpd, thread, _data = live_server
+    code, _h, body = _post(base, path, token=None)
+    assert code == 403 and body.get("error")
+    code, _h, body = _post(base, path, token="token-errado")
+    assert code == 403 and body.get("error")
+    assert thread.is_alive()
+
+
+def test_mutating_route_accepts_valid_token(live_server) -> None:
+    base, _httpd, _thread, _data = live_server
+    code, _h, body = _post(base, "/api/cancel", payload={})
+    assert code == 200 and body["ok"] is True
+    code, _h, body = _post(base, "/api/open-path", payload={"path": "nao-existe"})
+    assert code == 404
+    code, _h, body = _post(base, "/api/delete-clip", payload={})
+    assert code == 400
+
+
+def test_post_requires_json_content_type(live_server) -> None:
+    base, _httpd, thread, _data = live_server
+    for ctype in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data", None):
+        code, _h, body = _post(base, "/api/cancel", content_type=ctype)
+        assert code == 415, (ctype, code, body)
+    assert thread.is_alive()
+    code, _h, body = _post(base, "/api/cancel", content_type="application/json; charset=utf-8")
+    assert code == 200 and body["ok"] is True
+
+
+def test_post_requires_loopback_origin_same_port(live_server) -> None:
+    base, httpd, thread, _data = live_server
+    port = httpd.server_address[1]
+    bad_origins = [
+        None,
+        "",
+        "null",
+        "http://evil.example",
+        f"http://evil.example:{port}",
+        "http://127.0.0.1:9999",
+        f"https://127.0.0.1:{port}",
+        f"http://127.0.0.1.evil.example:{port}",
+        f"http://user@127.0.0.1:{port}",
+    ]
+    for origin in bad_origins:
+        code, _h, body = _post(base, "/api/cancel", origin=origin)
+        assert code == 403, (origin, code, body)
+    assert thread.is_alive()
+    for origin in (base, f"http://localhost:{port}"):
+        code, _h, body = _post(base, "/api/cancel", origin=origin)
+        assert code == 200 and body["ok"] is True
+
+
+def test_sec_fetch_site_blocks_cross_site_and_same_site(live_server) -> None:
+    base, _httpd, _thread, _data = live_server
+    for site in ("cross-site", "same-site", "CROSS-SITE", "none", "junk"):
+        code, _h, body = _post(base, "/api/cancel", extra_headers={"Sec-Fetch-Site": site})
+        assert code == 403, (site, code, body)
+    code, _h, body = _post(base, "/api/cancel")
+    assert code == 200
+    code, _h, body = _post(base, "/api/cancel", extra_headers={"Sec-Fetch-Site": "same-origin"})
+    assert code == 200
+
+
+def test_host_guard_blocks_non_loopback_and_wrong_port(live_server) -> None:
+    base, httpd, thread, _data = live_server
+    port = httpd.server_address[1]
+    bad_hosts = [
+        "evil.example",
+        f"evil.example:{port}",
+        f"127.0.0.1:{port + 1}",
+        "localhost",
+        "127.0.0.1.evil.example:" + str(port),
+        "",
+    ]
+    for host in bad_hosts:
+        headers = {"Host": host}
+        code, _h, body = _request(base, "/health", headers=headers)
+        assert code == 403, (host, code, body)
+        code, _h, body = _request(base, "/", headers=headers, text=True)
+        assert code == 403, (host, code)
+        code, _h, body = _request(base, "/frontend/app.js", headers=headers, text=True)
+        assert code == 403, (host, code)
+        code, _h, body = _post(base, "/api/cancel", extra_headers={"Host": host})
+        assert code == 403, (host, code, body)
+    assert thread.is_alive()
+    for host in (f"127.0.0.1:{port}", f"localhost:{port}"):
+        code, _h, body = _request(base, "/health", headers={"Host": host})
+        assert code == 200, (host, code, body)
+
+
+def test_delete_clip_csrf_attempt_does_not_delete(live_server) -> None:
+    base, _httpd, thread, data_dir = live_server
+    job_dir = data_dir / "output" / "job1"
+    clip_dir = job_dir / "shorts" / "001_clip"
+    clip_dir.mkdir(parents=True)
+    clip_mp4 = clip_dir / "001_clip.mp4"
+    clip_mp4.write_bytes(b"video")
+    pub_dir = job_dir / "_publicar" / "short"
+    pub_dir.mkdir(parents=True)
+    pub_mp4 = pub_dir / "001_clip.mp4"
+    pub_mp4.write_bytes(b"video")
+    pub_thumb = pub_dir / "001_clip.thumb.png"
+    pub_thumb.write_bytes(b"png")
+    manifest = job_dir / "manifest.json"
+    original = {
+        "clips": {
+            "S001": {
+                "category": "short",
+                "title": "Clipe",
+                "status": "done",
+                "output_path": str(clip_mp4),
+                "publish": {
+                    "video": str(pub_mp4),
+                    "thumb_base.png": str(pub_thumb),
+                },
+            }
+        }
+    }
+    manifest.write_text(json.dumps(original), encoding="utf-8")
+    body_payload = {"manifest": "output/job1/manifest.json", "clip_id": "S001"}
+
+    # Ataque clássico: página externa com POST simples text/plain e sem token.
+    code, _h, body = _post(
+        base,
+        "/api/delete-clip",
+        payload=body_payload,
+        origin="http://evil.example",
+        content_type="text/plain",
+        token=None,
+    )
+    assert code in (403, 415)
+    assert clip_mp4.exists() and pub_mp4.exists() and pub_thumb.exists()
+    assert json.loads(manifest.read_text(encoding="utf-8")) == original
+
+    # Origin válida, mas Content-Type errado -> 415.
+    code, _h, body = _post(base, "/api/delete-clip", payload=body_payload, content_type="text/plain")
+    assert code == 415
+    # JSON + token, mas Origin externo -> 403.
+    code, _h, body = _post(base, "/api/delete-clip", payload=body_payload, origin="http://evil.example")
+    assert code == 403
+    # Sem token -> 403.
+    code, _h, body = _post(base, "/api/delete-clip", payload=body_payload, token=None)
+    assert code == 403
+    assert clip_mp4.exists() and pub_mp4.exists() and pub_thumb.exists()
+    assert json.loads(manifest.read_text(encoding="utf-8")) == original
+    assert thread.is_alive()
+
+    # Fluxo legítimo continua funcionando.
+    code, _h, body = _post(base, "/api/delete-clip", payload=body_payload)
+    assert code == 200 and body["ok"] is True
+    assert not clip_mp4.exists() and not clip_dir.exists()
+    assert not pub_mp4.exists() and not pub_thumb.exists()
+    updated = json.loads(manifest.read_text(encoding="utf-8"))
+    assert updated["clips"]["S001"]["status"] == "deleted"
+
+
+def test_body_limit_invalid_json_and_non_object(live_server) -> None:
+    base, _httpd, thread, _data = live_server
+    headers = {
+        "Origin": base,
+        "Content-Type": "application/json",
+        "X-Cortes-Token": TEST_TOKEN,
+        "Content-Length": str(server.MAX_BODY_BYTES + 1),
+    }
+    code, _h, body = _request(base, "/api/cancel", method="POST", headers=headers, raw=b"{}")
+    assert code == 413
+    assert thread.is_alive()
+
+    code, _h, body = _request(
+        base,
+        "/api/cancel",
+        method="POST",
+        headers={"Origin": base, "Content-Type": "application/json", "X-Cortes-Token": TEST_TOKEN},
+        raw=b"{invalido",
+    )
+    assert code == 400 and body.get("error")
+    code, _h, body = _request(
+        base,
+        "/api/cancel",
+        method="POST",
+        headers={"Origin": base, "Content-Type": "application/json", "X-Cortes-Token": TEST_TOKEN},
+        raw=b"[]",
+    )
+    assert code == 400
+    assert thread.is_alive()
+
+
+def test_security_headers_on_html_json_files_and_errors(live_server, monkeypatch) -> None:
+    base, _httpd, _thread, data_dir = live_server
+    monkeypatch.setattr(server, "quick_engine_status", lambda: {"ffmpeg": True, "ffprobe": True, "yt-dlp": True})
+    (data_dir / "output" / "amostra.txt").write_text("ok", encoding="utf-8")
+
+    responses = [
+        _request(base, "/health")[1],
+        _request(base, "/", text=True)[1],
+        _request(base, "/frontend/app.js", text=True)[1],
+        _request(base, "/output/amostra.txt", text=True)[1],
+        _request(base, "/api/inexistente")[1],
+        _post(base, "/api/cancel", token=None)[1],
+        _request(base, "/api/cancel", method="OPTIONS", headers={"Origin": base})[1],
+    ]
+    for headers in responses:
+        assert _header(headers, "X-Content-Type-Options") == "nosniff"
+        assert _header(headers, "X-Frame-Options") == "DENY"
+        assert _header(headers, "Referrer-Policy") == "no-referrer"
+        csp = _header(headers, "Content-Security-Policy") or ""
+        assert "default-src 'self'" in csp
+        assert "script-src 'self'" in csp
+        assert "object-src 'none'" in csp
+        assert "frame-ancestors 'none'" in csp
+        assert "unsafe-eval" not in csp
+        assert "http://" not in csp and "https://" not in csp
+
+
+def test_cors_only_loopback_same_port(live_server) -> None:
+    base, httpd, _thread, _data = live_server
+    port = httpd.server_address[1]
+    evil = "http://evil.example"
+    for path in ("/health", "/api/jobs/active"):
+        code, headers, _body = _request(base, path, headers={"Origin": evil})
+        assert code == 200
+        assert _header(headers, "Access-Control-Allow-Origin") is None
+    code, headers, _body = _request(base, "/health", headers={"Origin": f"http://localhost:{port}"})
+    assert code == 200 and _header(headers, "Access-Control-Allow-Origin") == f"http://localhost:{port}"
+    code, headers, _body = _request(base, "/health", headers={"Origin": f"http://127.0.0.1:{port + 1}"})
+    assert code == 200 and _header(headers, "Access-Control-Allow-Origin") is None
+
+    code, headers, _body = _request(base, "/api/run", method="OPTIONS", headers={"Origin": evil})
+    assert _header(headers, "Access-Control-Allow-Origin") is None
+    code, headers, _body = _request(base, "/api/run", method="OPTIONS", headers={"Origin": base})
+    assert _header(headers, "Access-Control-Allow-Origin") == base
+    code, headers, _body = _request(
+        base,
+        "/api/run",
+        method="OPTIONS",
+        headers={"Origin": base, "Host": "evil.example"},
+    )
+    assert code == 403
+    assert _header(headers, "Access-Control-Allow-Origin") is None
+
+
+def test_index_injects_active_env_token_for_frontend(live_server) -> None:
+    base, _httpd, _thread, _data = live_server
+    code, headers, html = _request(base, "/", text=True)
+    assert code == 200
+    assert f'name="cortes-control-token" content="{TEST_TOKEN}"' in html
+    assert "__CORTES_CONTROL_TOKEN__" not in html
+    assert _header(headers, "Cache-Control") == "no-store"
+    code, _h, html_front = _request(base, "/frontend/index.html", text=True)
+    assert code == 200 and TEST_TOKEN in html_front
+    code, _h, body = _request(base, "/health")
+    assert TEST_TOKEN not in json.dumps(body)
+
+
+def test_ephemeral_token_only_in_index_and_shutdown_always_authenticated(live_server, monkeypatch, capsys) -> None:
+    base, _httpd, thread, _data = live_server
+    monkeypatch.delenv("CORTES_CONTROL_TOKEN", raising=False)
+    token = server._init_control_token()
+    assert token and token != TEST_TOKEN
+    assert server._CONTROL_TOKEN_EPHEMERAL is True
+
+    code, headers, html = _request(base, "/", text=True)
+    assert code == 200
+    assert f'name="cortes-control-token" content="{token}"' in html
+    assert "__CORTES_CONTROL_TOKEN__" not in html
+    assert _header(headers, "Cache-Control") == "no-store"
+
+    monkeypatch.setattr(server, "quick_engine_status", lambda: {"ffmpeg": True, "ffprobe": True, "yt-dlp": True})
+    monkeypatch.setattr(server, "check_all", lambda: [])
+    monkeypatch.setattr(server, "check_optional", lambda: [])
+    code, _h, health_text = _request(base, "/health", text=True)
+    assert code == 200 and token not in health_text
+    code, _h, check_text = _request(base, "/api/check", text=True)
+    assert code == 200 and token not in check_text
+    code, _h, body = _request(base, "/api/jobs/active", text=True)
+    assert code == 200 and token not in body
+
+    code, headers, body = _post(base, "/api/shutdown", token=None)
+    assert code == 403 and token not in json.dumps(body)
+    assert all(token not in value for value in headers.values())
+    assert thread.is_alive()
+    code, _h, body = _post(base, "/api/shutdown", token="errado")
+    assert code == 403 and token not in json.dumps(body)
+    assert thread.is_alive()
+
+    code, _h, body = _post(base, "/api/shutdown", token=token)
+    assert code == 200 and body["ok"] is True
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    captured = capsys.readouterr()
+    assert token not in captured.out and token not in captured.err
+
+
+def test_frontend_files_use_control_token_placeholder() -> None:
+    root = Path(server.__file__).resolve().parent
+    html = (root / "frontend" / "index.html").read_text(encoding="utf-8")
+    js = (root / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert 'name="cortes-control-token"' in html
+    assert server.TOKEN_PLACEHOLDER in html
+    assert "cortes-control-token" in js
+    assert "X-Cortes-Token" in js

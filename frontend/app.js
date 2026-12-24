@@ -1,6 +1,8 @@
 (function () {
   'use strict';
   const BASE = window.location.origin; // mesma origem (servido por server.py)
+  const tokenMeta = document.querySelector('meta[name="cortes-control-token"]');
+  const CONTROL_TOKEN = tokenMeta ? String(tokenMeta.content || '') : '';
   const CONNECTION_ERROR = 'Backend local não está rodando. Rode `python server.py` na pasta do projeto.';
   const $ = (id) => document.getElementById(id);
   let jobId = null;
@@ -95,10 +97,12 @@
   }
   async function api(path, body) {
     let response;
+    const isPost = body !== undefined;
+    const headers = isPost ? { 'Content-Type': 'application/json', 'X-Cortes-Token': CONTROL_TOKEN } : undefined;
     try {
       response = await fetch(BASE + path, {
-        method: body === undefined ? 'GET' : 'POST',
-        ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+        method: isPost ? 'POST' : 'GET',
+        ...(isPost ? { headers, body: JSON.stringify(body) } : {}),
         signal: AbortSignal.timeout(['/api/run', '/api/resume', '/api/thumbs'].includes(path) ? 300000 : 15000)
       });
     } catch (_) { throw new Error(CONNECTION_ERROR); }

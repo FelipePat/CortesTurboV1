@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import html
 import json
 import mimetypes
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -35,6 +37,34 @@ JOBS_DIR = _paths.jobs_dir
 HOST = "127.0.0.1"
 PORT = 8000
 MAX_GEMINI_CHARS = 200_000
+MAX_BODY_BYTES = 2_500_000
+TOKEN_PLACEHOLDER = "__CORTES_CONTROL_TOKEN__"
+CSP_HEADER = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; media-src 'self'; connect-src 'self'; font-src 'self'; "
+    "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+)
+_CONTROL_TOKEN = ""
+_CONTROL_TOKEN_EPHEMERAL = False
+
+
+class _PayloadTooLarge(ValueError):
+    pass
+
+
+def _init_control_token(token: str | None = None) -> str:
+    """Define o token de controle da execução (env do launcher ou efêmero por start)."""
+    global _CONTROL_TOKEN, _CONTROL_TOKEN_EPHEMERAL
+    if token is None:
+        token = os.environ.get("CORTES_CONTROL_TOKEN", "")
+    token = (token or "").strip()
+    if token:
+        _CONTROL_TOKEN = token
+        _CONTROL_TOKEN_EPHEMERAL = False
+    else:
+        _CONTROL_TOKEN = secrets.token_urlsafe(32)
+        _CONTROL_TOKEN_EPHEMERAL = True
+    return _CONTROL_TOKEN
 
 
 def _refresh_paths(data_dir: str | None = None, frontend_dir: str | None = None) -> None:
@@ -54,7 +84,7 @@ def _refresh_paths(data_dir: str | None = None, frontend_dir: str | None = None)
 
 
 def _is_allowed_origin(origin: str, port: int | None = None) -> bool:
-    if not origin:
+    if not origin or not isinstance(origin, str):
         return False
     try:
         parsed = urlparse(origin)
@@ -62,13 +92,38 @@ def _is_allowed_origin(origin: str, port: int | None = None) -> bool:
         return False
     if parsed.scheme != "http":
         return False
+    if parsed.username or parsed.password:
+        return False
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        return False
     if parsed.hostname not in {"127.0.0.1", "localhost"}:
         return False
-    allowed_port = port or PORT
+    allowed_port = int(port or PORT)
     try:
-        return int(parsed.port or 80) == int(allowed_port)
+        return int(parsed.port or 80) == allowed_port
     except (TypeError, ValueError):
         return False
+
+
+def _is_allowed_host(host: str, port: int) -> bool:
+    value = (host or "").strip().lower()
+    if not value:
+        return False
+    allowed = {f"127.0.0.1:{int(port)}", f"localhost:{int(port)}"}
+    if int(port) == 80:
+        allowed.update({"127.0.0.1", "localhost"})
+    return value in allowed
+
+
+def _render_index_html(raw: bytes) -> bytes:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+    if TOKEN_PLACEHOLDER in text:
+        token = html.escape(_CONTROL_TOKEN, quote=True)
+        text = text.replace(TOKEN_PLACEHOLDER, token)
+    return text.encode("utf-8")
 
 
 def _is_busy() -> bool:
@@ -127,10 +182,15 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict) 
         request_port = handler.server.server_address[1]
     except Exception:
         request_port = PORT
-    if _is_allowed_origin(origin, request_port):
+    host_ok = _is_allowed_host(handler.headers.get("Host", ""), request_port)
+    if host_ok and _is_allowed_origin(origin, request_port):
         handler.send_header("Access-Control-Allow-Origin", origin)
+        handler.send_header("Vary", "Origin")
+    if getattr(handler, "close_connection", False):
+        handler.send_header("Connection", "close")
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
     handler.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
     handler.send_header("Access-Control-Allow-Headers", "Content-Type, X-Cortes-Token")
     handler.end_headers()
@@ -141,12 +201,36 @@ def _error(handler: BaseHTTPRequestHandler, status: int, message: str) -> None:
     _json_response(handler, status, {"error": message})
 
 
+def _discard_request_body(handler: BaseHTTPRequestHandler) -> bool:
+    """Consome o corpo pendente para fechar a conexão sem RST; False se não for possível drenar."""
+    try:
+        length = int(handler.headers.get("Content-Length", "0") or "0")
+    except (TypeError, ValueError):
+        return False
+    if length <= 0 or length > MAX_BODY_BYTES:
+        return False
+    remaining = length
+    while remaining > 0:
+        chunk = handler.rfile.read(min(remaining, 65536))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+    return remaining == 0
+
+
 def _read_json_body(handler: BaseHTTPRequestHandler) -> dict:
-    length = int(handler.headers.get("Content-Length", "0") or "0")
+    raw_length = handler.headers.get("Content-Length", "0")
+    try:
+        length = int(raw_length or "0")
+    except (TypeError, ValueError) as e:
+        handler.close_connection = True
+        raise ValueError("Content-Length inválido.") from e
     if length < 0:
+        handler.close_connection = True
         raise ValueError("Content-Length inválido.")
-    if length > 2_500_000:
-        raise ValueError("Corpo da requisição muito grande.")
+    if length > MAX_BODY_BYTES:
+        handler.close_connection = True
+        raise _PayloadTooLarge("Corpo da requisição muito grande.")
     raw = handler.rfile.read(length) if length else b""
     if not raw:
         return {}
@@ -535,6 +619,34 @@ def _files_for_manifest(manifest_path: Path) -> list[dict]:
 class Handler(BaseHTTPRequestHandler):
     server_version = f"CortesTURBO/{__version__}"
 
+    def end_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP_HEADER)
+        super().end_headers()
+
+    def _request_port(self) -> int:
+        try:
+            return int(self.server.server_address[1])
+        except Exception:
+            return int(PORT)
+
+    def _host_valid(self) -> bool:
+        return _is_allowed_host(self.headers.get("Host", ""), self._request_port())
+
+    def _token_valid(self) -> bool:
+        expected = _CONTROL_TOKEN
+        supplied = self.headers.get("X-Cortes-Token", "")
+        if not expected or not supplied:
+            return False
+        return hmac.compare_digest(expected.encode("utf-8"), supplied.encode("utf-8"))
+
+    def _reject(self, status: int, message: str) -> None:
+        if not _discard_request_body(self):
+            self.close_connection = True
+        _error(self, status, message)
+
     def log_message(self, fmt: str, *args) -> None:  # quieter
         msg = fmt % args
         if "/api/jobs/" in msg and "GET" in msg:
@@ -544,35 +656,46 @@ class Handler(BaseHTTPRequestHandler):
     def _send_cors_preflight(self) -> None:
         self.send_response(204)
         origin = self.headers.get("Origin", "")
-        try:
-            request_port = self.server.server_address[1]
-        except Exception:
-            request_port = PORT
+        request_port = self._request_port()
         if _is_allowed_origin(origin, request_port):
             self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Cortes-Token")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_OPTIONS(self) -> None:  # noqa: N802
+        if not self._host_valid():
+            return _error(self, 403, "Host inválido.")
         self._send_cors_preflight()
 
     def _serve_file(self, path: Path, *, download: bool = False) -> None:
         if not path.exists() or not path.is_file():
             return _error(self, 404, "Arquivo não encontrado.")
+        try:
+            is_index = path.resolve() == (FRONTEND_DIR / "index.html").resolve()
+        except Exception:
+            is_index = False
         ctype, _ = mimetypes.guess_type(str(path))
         ctype = ctype or "application/octet-stream"
         data = path.read_bytes()
+        if is_index:
+            data = _render_index_html(data)
+            ctype = "text/html; charset=utf-8"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        if is_index:
+            self.send_header("Cache-Control", "no-store")
         if download:
             self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._host_valid():
+            return _error(self, 403, "Host inválido.")
         parsed = urlparse(self.path)
         path = unquote(parsed.path or "/")
         qs = parse_qs(parsed.query or "")
@@ -725,16 +848,26 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = unquote(parsed.path or "/")
+        if not self._host_valid():
+            return self._reject(403, "Host inválido.")
+        if not _is_allowed_origin(self.headers.get("Origin", ""), self._request_port()):
+            return self._reject(403, "Origin inválido.")
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site and fetch_site != "same-origin":
+            return self._reject(403, "Requisição cross-site bloqueada.")
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return self._reject(415, "Content-Type deve ser application/json.")
+        if not self._token_valid():
+            return self._reject(403, "Token de controle inválido.")
         try:
             data = _read_json_body(self)
+        except _PayloadTooLarge as e:
+            return _error(self, 413, str(e))
         except ValueError as e:
             return _error(self, 400, str(e))
 
         if path == "/api/shutdown":
-            expected = os.environ.get("CORTES_CONTROL_TOKEN", "")
-            supplied = self.headers.get("X-Cortes-Token", "")
-            if expected and not hmac.compare_digest(expected, supplied):
-                return _error(self, 403, "Token de controle inválido.")
             if _is_busy():
                 return _error(self, 409, "Há um job em execução. Aguarde ou cancele antes de encerrar.")
             _json_response(self, 200, {"ok": True, "message": "Encerrando servidor."})
@@ -1062,6 +1195,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.data_dir:
         _refresh_paths(data_dir=args.data_dir)
     ensure_managed_path()
+    _init_control_token()
     HOST = str(args.host or HOST)
     PORT = int(args.port or PORT)
     _paths.ensure_data_dirs()

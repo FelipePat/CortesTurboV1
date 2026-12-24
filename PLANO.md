@@ -7,7 +7,7 @@
 - **Atualizado em:** 2026-12-24
 - **Versão de partida:** v0.6.5 (branch local `sync/v0.6.5`, commit base `117c927` + docs do laudo/revisão)
 - **Versão alvo:** v1.0.0
-- **Próximo passo:** Fase 0 — decidir D1–D5 com o dono e corrigir os bloqueadores P0/P1 (T01–T12); baseline: `docs/qa/LAUDO-QA-2026-12-24.md` (REPROVADO) e `docs/REVISAO-TECNICA-2026-12-24.md`
+- **Próximo passo:** Fase 0 em andamento — T01/T02 concluídos pelo Dev (guardas de segurança, token de controle e testes em `tests/test_server.py`; aguardando homologação do QA). Próximas tarefas: T05 (`Range`), T07–T09 e T03–T04, conforme D1–D5. Baseline: `docs/qa/LAUDO-QA-2026-12-24.md` (REPROVADO) e `docs/REVISAO-TECNICA-2026-12-24.md`
 
 ## Objetivo
 
@@ -101,8 +101,8 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 
 | ID | Tarefa | Origem | Esforço |
 |---|---|---|---|
-| T01 | Guarda de segurança em todas as rotas: `Host` loopback (403), `Content-Type: application/json` (415), `Origin` loopback mesma porta (403), `Sec-Fetch-Site`, headers de segurança (`nosniff`, `X-Frame-Options`, `Referrer-Policy`, CSP) e CORS só loopback | P0-1, ACH-01, ACH-11 | M |
-| T02 | Token de controle por execução em todas as rotas mutantes (`hmac.compare_digest`), `shutdown` sempre autenticado, token efêmero injetado no HTML quando não há `CORTES_CONTROL_TOKEN`, frontend/launcher/testes enviando o header | P0-1 | P |
+| T01 | [x] Guarda de segurança em todas as rotas: `Host` loopback (403), `Content-Type: application/json` (415), `Origin` loopback mesma porta (403), `Sec-Fetch-Site`, headers de segurança (`nosniff`, `X-Frame-Options`, `Referrer-Policy`, CSP) e CORS só loopback | P0-1, ACH-01, ACH-11 | M |
+| T02 | [x] Token de controle por execução em todas as rotas mutantes (`hmac.compare_digest`), `shutdown` sempre autenticado, token efêmero injetado no HTML quando não há `CORTES_CONTROL_TOKEN`, frontend/launcher/testes enviando o header | P0-1 | P |
 | T03 | Updater: somente HTTPS + hosts permitidos (manifesto e assets), `min_launcher` fail-closed e explícito, limite de resposta em `fetch_text`/`fetch_json`, correção do HTTP 416 em `download_file` | P0-2, P2-1, ACH-11 | M |
 | T04 | `--finish-launcher-update`: alvo canônico + SHA-256 do executável em execução conferido, retorno ≠ 0 e log em divergência, escrita atômica | P0-3 | P |
 | T05 | `_serve_file` em streaming (blocos), `Accept-Ranges`, `Range` 206/416 e `Content-Range` | P1-3, ACH-05 | M |
@@ -191,6 +191,7 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 - **2026-12-24 — Testes em camadas L0–L4:** suíte leve offline no padrão e no CI; E2E com FFmpeg sintético condicional; pesados/online marcados (`heavy`/`online`) e registrados em `docs/qa/VALIDACAO-V1.0.md`. Sem `.venv` obrigatório no HD.
 - **2026-12-24 — Itens de `OTIMIZACOES_PENDENTES.md` entram na Fase 3** (presets, nomes amigáveis, limpeza, tamanho, progresso intra-FFmpeg); enxugar o runtime (~323 MB, T52) e code-signing (T51) ficam para 1.x, salvo decisão contrária do dono. `/health` já existe e foi marcado como resolvido.
 - **2026-12-24 — Documentos de governança criados pelo Criador** (`docs/BRIEFING.md`, `docs/ARQUITETURA.md`, `PLANO.md`, `AGENTS.md`) como parte da Fase 0; a revisão final de conteúdo (README/telas) é da Fase 3. Nenhum código-fonte, teste, README ou documento de `docs/qa/` foi alterado nesta etapa.
+- **2026-12-24 — T01/T02 implementados (Dev):** `server.py` valida `Host` loopback na porta do servidor em GET/POST/OPTIONS (403), exige em todo POST `Origin` loopback da mesma porta (403), `Sec-Fetch-Site` ausente ou `same-origin` (403 caso contrário), `Content-Type: application/json` (415) e `X-Cortes-Token` via `hmac.compare_digest` (403), inclusive em `/api/shutdown`; gera token efêmero (`secrets.token_urlsafe(32)`) quando `CORTES_CONTROL_TOKEN` não está no ambiente e injeta no HTML servido em `/` (meta `cortes-control-token`, placeholder `__CORTES_CONTROL_TOKEN__`), sem expor em `/health`, `/api/check`, logs ou erros; `frontend/app.js` lê o meta e envia o header em todo POST; `launcher/process.py` envia `Origin` no `shutdown`; CORS/ACAO só para origem loopback da mesma porta e com `Host` válido; headers `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` e CSP (`default-src 'self'`, `script-src 'self'`, `style-src 'self' 'unsafe-inline'`, `img-src 'self' data:`, sem origens externas/`unsafe-eval`); corpo > 2.500.000 bytes → 413 com `Connection: close`; JSON inválido/não-objeto → 400. Testes antigos adaptados + 22 novos em `tests/test_server.py` (82 passed).
 - **2026-12-24 — Toda mudança de escopo deve ser registrada aqui** e comunicada ao dono; itens de `docs/qa/` da rodada v0.6.5 não são editados.
 
 ## Decisões pendentes
