@@ -103,7 +103,7 @@
       response = await fetch(BASE + path, {
         method: isPost ? 'POST' : 'GET',
         ...(isPost ? { headers, body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(['/api/run', '/api/resume', '/api/thumbs'].includes(path) ? 300000 : 15000)
+        signal: AbortSignal.timeout(['/api/run', '/api/resume', '/api/thumbs', '/api/parse', '/api/youtube-copy', '/api/ai-enrich'].includes(path) ? 300000 : 15000)
       });
     } catch (_) { throw new Error(CONNECTION_ERROR); }
     if (!response.ok) {
@@ -357,7 +357,7 @@
     }).filter(Boolean);
 
     // Keep signature stable to avoid wiping user edits in copy fields.
-    const signature = JSON.stringify(items.map(i => [i.url, i.clip_id]));
+    const signature = JSON.stringify(items.map(i => [i.url, i.clip_id, i.thumb_url, i.prompt_url, i.publish_url, i.status]));
     if (signature === fileSignature) return;
     fileSignature = signature;
     $('results').replaceChildren();
@@ -426,11 +426,12 @@
       }, !openTarget));
 
       actions.append(button('Apagar', async () => {
-        if (!manifest || !item.clip_id) { notice('Manifest/clip n?o identificado para apagar.', 'error'); return; }
-        const ok = window.confirm(`Apagar este corte do disco?\n\n${item.title || item.clip_id}\n\nEssa a??o remove o MP4/thumb/prompt do HD.`);
+        if (!manifest || !item.clip_id) { notice('Manifest/clip não identificado para apagar.', 'error'); return; }
+        const ok = window.confirm(`Apagar este corte do disco?\n\n${item.title || item.clip_id}\n\nEssa ação remove o MP4/thumb/prompt do HD.`);
         if (!ok) return;
         try {
           await api('/api/delete-clip', { manifest, clip_id: item.clip_id });
+          copyCache.delete(item.clip_id);
           notice('Corte apagado do disco.', 'success');
           fileSignature = '';
           await loadFiles();
@@ -522,7 +523,17 @@
         notice('O job não existe mais no servidor. Você já pode iniciar outro.', 'error');
         return;
       }
-      notice(error.message, 'error'); schedule();
+      pollFailures += 1;
+      if (pollFailures >= POLL_MAX_FAILURES) {
+        stopPolling();
+        activeJob = false;
+        lock(false);
+        notice('Perdi a conexão com o servidor após várias tentativas. Verifique se o CortesTURBO está aberto e clique em Retomar.', 'error');
+        return;
+      }
+      const backoff = Math.min(15000, 1200 * Math.pow(2, Math.max(0, pollFailures - 1)));
+      notice(error.message + ` (tentativa ${pollFailures}/${POLL_MAX_FAILURES})`, 'error');
+      schedule(backoff);
     }
     finally { polling = false; }
   }
@@ -530,29 +541,59 @@
     try {
       const data = await api('/api/jobs/active');
       const job = data && data.job;
-      if (!job || !job.job_id || job.status !== 'running') return false;
-      stopPolling();
-      jobId = String(job.job_id);
+      if (!job || !job.job_id) return false;
+      const status = String(job.status || '');
       if (job.manifest) manifest = job.manifest;
-      activeJob = true;
-      lock(false);
-      $('progress-area').hidden = false;
-      $('job-status').textContent = phaseLabel(job.phase || 'starting', job.status);
-      etaSnapshot = {
-        etaSec: (job.eta_sec === null || job.eta_sec === undefined) ? null : Number(job.eta_sec),
-        elapsedSec: Number(job.elapsed_sec) || 0,
-        receivedAt: Date.now(),
-        phase: String(job.phase || 'starting'),
-        status: String(job.status || 'running'),
-      };
-      startEtaTick();
-      if (announce) notice('Já existe um job em execução. Retomando o acompanhamento...', 'success');
-      poll();
-      return true;
+      jobId = String(job.job_id);
+
+      if (status === 'running') {
+        stopPolling();
+        activeJob = true;
+        lock(false);
+        $('progress-area').hidden = false;
+        $('job-status').textContent = phaseLabel(job.phase || 'starting', job.status);
+        etaSnapshot = {
+          etaSec: (job.eta_sec === null || job.eta_sec === undefined) ? null : Number(job.eta_sec),
+          elapsedSec: Number(job.elapsed_sec) || 0,
+          receivedAt: Date.now(),
+          phase: String(job.phase || 'starting'),
+          status: String(job.status || 'running'),
+        };
+        startEtaTick();
+        if (announce) notice('Já existe um job em execução. Retomando o acompanhamento...', 'success');
+        poll();
+        return true;
+      }
+
+      if (status === 'interrupted') {
+        stopPolling();
+        activeJob = false;
+        lock(false);
+        $('progress-area').hidden = false;
+        $('job-status').textContent = 'Interrompido (servidor reiniciado)';
+        $('progress-text').textContent = 'Job interrompido. Você pode retomar pelo manifest.';
+        $('eta-text').textContent = 'ETA: interrompido';
+        $('elapsed-text').textContent = 'Decorrido: --:--';
+        if (announce) notice('Job interrompido detectado. Clique em "Retomar" para continuar.', 'error');
+        try { await loadFiles(); } catch (_) { /* best effort */ }
+        return true;
+      }
+
+      // outros estados finais conhecidos: apenas restaura manifest/arquivos
+      if (['done', 'completed', 'failed', 'cancelled'].includes(status)) {
+        activeJob = false;
+        lock(false);
+        if (job.manifest) {
+          try { await loadFiles(); } catch (_) { /* best effort */ }
+        }
+        return false;
+      }
+      return false;
     } catch (_) {
       return false;
     }
   }
+
   async function execute(kind) {
     if (busy || activeJob) return;
     const body = payload(); if (!body) return;
@@ -625,7 +666,7 @@
     try {
       await api('/api/' + kind, { manifest });
       notice(kind === 'resume' ? 'Retomada solicitada. Consultando o job existente.' : 'Thumbnails solicitadas. Atualizando os arquivos.', 'success');
-      if (kind === 'resume') { activeJob = true; schedule(); } else await loadFiles();
+      if (kind === 'resume') { activeJob = true; schedule(); } else { copyCache.clear(); fileSignature = ''; await loadFiles(); }
     } catch (error) {
       if (error.status === 409) {
         const restored = await restoreActiveJob(true);

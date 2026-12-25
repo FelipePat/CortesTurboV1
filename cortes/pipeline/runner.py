@@ -154,21 +154,26 @@ def _video_meta_from_info(info: dict[str, Any], url: str) -> dict[str, Any]:
     }
 
 
-def _resolve_video_meta(job: VideoJob, logger) -> dict[str, Any]:
+def _resolve_video_meta(job: VideoJob, logger, *, timeout: int = 180, optional: bool = False) -> tuple[dict[str, Any], str | None]:
     if not job.url:
-        return {"video_id": "video_local", "title": "video_local", "channel": "", "duration_sec": 0.0, "webpage_url": ""}
-    logger.info("Consultando metadados do vídeo...")
-    info, res = get_video_info(job.url)
+        return {"video_id": "video_local", "title": "video_local", "channel": "", "duration_sec": 0.0, "webpage_url": ""}, None
+    logger.info("Consultando metadados do v?deo...")
+    info, res = get_video_info(job.url, timeout=timeout)
     if not res.ok or not info:
-        logger.warning("Não foi possível obter metadados via yt-dlp (%s). Seguindo com dados mínimos.", res.output[:300])
+        msg = (res.output or "").strip()
+        if optional:
+            warning = f"Metadados do YouTube indispon?veis (seguindo sem bloquear): {msg[:300]}"
+            logger.warning("%s", warning)
+        else:
+            warning = None
+            logger.warning("N?o foi poss?vel obter metadados via yt-dlp (%s). Seguindo com dados m?nimos.", msg[:300])
         # fallback: parse id from URL
         vid = "video"
         m = __import__("re").search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", job.url)
         if m:
             vid = m.group(1)
-        return {"video_id": vid, "title": vid, "channel": "", "duration_sec": 0.0, "webpage_url": job.url}
-    return _video_meta_from_info(info, job.url)
-
+        return {"video_id": vid, "title": vid, "channel": "", "duration_sec": 0.0, "webpage_url": job.url}, warning
+    return _video_meta_from_info(info, job.url), None
 
 def run_job(
     job: VideoJob,
@@ -230,15 +235,19 @@ def run_job(
 
     # Resolve metadata (best-effort; do not block dry-run parse)
     _emit_progress(phase="preparing")
+    meta_warning = None
     if job.url:
         try:
-            meta = _resolve_video_meta(job, get_logger())
+            meta_timeout = 10 if dry_run else 180
+            meta, meta_warning = _resolve_video_meta(job, get_logger(), timeout=meta_timeout, optional=bool(dry_run))
         except Exception:
             vid = "video"
             m = __import__("re").search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{6,})", job.url)
             if m:
                 vid = m.group(1)
             meta = {"video_id": vid, "title": vid, "channel": "", "duration_sec": 0.0, "webpage_url": job.url}
+            if dry_run:
+                meta_warning = "Metadados do YouTube indispon?veis (seguindo sem bloquear). URL ser? usada sem metadados."
     else:
         meta = {"video_id": "video_local", "title": Path(job.source_file or "video_local").stem, "channel": "", "duration_sec": 0.0, "webpage_url": ""}
 
@@ -317,9 +326,13 @@ def run_job(
 
     # Validate clips against duration
     warnings: list[str] = []
+    if meta_warning:
+        warnings.append(meta_warning)
     for clip in clips:
         _validate_clip_bounds(clip, duration_sec, warnings)
     for w in warnings:
+        if w == meta_warning:
+            continue  # j? logado em _resolve_video_meta
         logger.warning(w)
 
     # Dry-run output

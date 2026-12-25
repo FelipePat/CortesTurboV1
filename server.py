@@ -160,9 +160,34 @@ def _render_index_html(raw: bytes) -> bytes:
     return text.encode("utf-8")
 
 
+_postop_lock = threading.Lock()
+_postop_active = 0
+
+
+def _begin_postop() -> bool:
+    global _postop_active
+    with _job_lock:
+        if any(j.get("status") == "running" for j in _jobs.values()):
+            return False
+        with _postop_lock:
+            if _postop_active > 0:
+                return False
+            _postop_active += 1
+            return True
+
+
+def _end_postop() -> None:
+    global _postop_active
+    with _postop_lock:
+        _postop_active = max(0, _postop_active - 1)
+
+
 def _is_busy() -> bool:
     with _job_lock:
-        return any(j.get("status") == "running" for j in _jobs.values())
+        running = any(j.get("status") == "running" for j in _jobs.values())
+    with _postop_lock:
+        postop = _postop_active > 0
+    return running or postop
 
 
 def _active_job() -> dict | None:
@@ -933,15 +958,17 @@ class Handler(BaseHTTPRequestHandler):
             manifest = str(payload.get("manifest") or "")
             mp = Path(manifest) if manifest else None
             if (not mp or not mp.exists()) and payload.get("status") == "running":
-                # best effort: pick most recently modified manifest in output/
+                # fallback restrito ao layout do próprio job (nunca pegar manifest de outro vídeo)
                 try:
-                    candidates = sorted(OUTPUT_DIR.glob("*/manifest.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-                    if candidates:
-                        mp = candidates[0]
-                        payload["manifest"] = str(mp)
-                        with _job_lock:
-                            if job_id in _jobs:
-                                _jobs[job_id]["manifest"] = str(mp)
+                    layout = str(payload.get("layout") or "").strip()
+                    if layout:
+                        cand = Path(layout) / "manifest.json"
+                        if cand.exists():
+                            mp = cand
+                            payload["manifest"] = str(mp)
+                            with _job_lock:
+                                if job_id in _jobs:
+                                    _jobs[job_id]["manifest"] = str(mp)
                 except Exception:
                     mp = None
             if mp and mp.exists():
@@ -1141,125 +1168,140 @@ class Handler(BaseHTTPRequestHandler):
             return _json_response(self, 202, {"job_id": job_id, "status": "running"})
 
         if path == "/api/thumbs":
+            if not _begin_postop():
+                return _error(self, 409, "Já há um job em execução. Aguarde ou cancele antes de gerar thumbnails.")
             try:
-                manifest = _safe_manifest_path(str(data.get("manifest") or ""))
-            except ValueError as e:
-                return _error(self, 400, str(e))
-            cmd = [sys.executable, "-m", "cortes", "thumbs", "--manifest", str(manifest)]
-            only = str(data.get("only") or "").strip()
-            if only:
-                cmd += ["--only", only]
-            if bool(data.get("force")):
-                cmd += ["--force"]
-            try:
-                proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
-            except subprocess.TimeoutExpired:
-                return _error(self, 500, "Timeout ao gerar thumbnails (10 min).")
-            out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-            return _json_response(self, 200, {"ok": proc.returncode == 0, "output": out[-8000:], "error": "" if proc.returncode == 0 else out[-2000:]})
+                try:
+                    manifest = _safe_manifest_path(str(data.get("manifest") or ""))
+                except ValueError as e:
+                    return _error(self, 400, str(e))
+                cmd = [sys.executable, "-m", "cortes", "thumbs", "--manifest", str(manifest)]
+                only = str(data.get("only") or "").strip()
+                if only:
+                    cmd += ["--only", only]
+                if bool(data.get("force")):
+                    cmd += ["--force"]
+                try:
+                    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
+                except subprocess.TimeoutExpired:
+                    return _error(self, 500, "Timeout ao gerar thumbnails (10 min).")
+                out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+                return _json_response(self, 200, {"ok": proc.returncode == 0, "output": out[-8000:], "error": "" if proc.returncode == 0 else out[-2000:]})
+            finally:
+                _end_postop()
 
         if path == "/api/ai-enrich":
+            if not _begin_postop():
+                return _error(self, 409, "Já há um job em execução. Aguarde ou cancele antes de enriquecer com Gemini.")
             try:
-                manifest = _safe_manifest_path(str((data or {}).get("manifest") or ""))
-            except ValueError as e:
-                return _error(self, 400, str(e))
-            cmd = [sys.executable, "-m", "cortes", "enrich", "--manifest", str(manifest)]
-            only = str((data or {}).get("only") or "").strip()
-            if only:
-                cmd += ["--only", only]
-            if bool((data or {}).get("no_copy")):
-                cmd += ["--no-copy"]
-            if bool((data or {}).get("reuse_copy")):
-                cmd += ["--reuse-copy"]
-            for key, flag in (("text_model", "--text-model"), ("text_fallbacks", "--text-fallbacks")):
-                val = str((data or {}).get(key) or "").strip()
-                if val:
-                    cmd += [flag, val]
-            try:
-                proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
-            except subprocess.TimeoutExpired:
-                return _error(self, 500, "Timeout ao enriquecer com Gemini (60 min).")
-            out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-            return _json_response(self, 200, {"ok": proc.returncode == 0, "output": out[-12000:], "error": "" if proc.returncode == 0 else out[-3000:]})
+                try:
+                    manifest = _safe_manifest_path(str((data or {}).get("manifest") or ""))
+                except ValueError as e:
+                    return _error(self, 400, str(e))
+                cmd = [sys.executable, "-m", "cortes", "enrich", "--manifest", str(manifest)]
+                only = str((data or {}).get("only") or "").strip()
+                if only:
+                    cmd += ["--only", only]
+                if bool((data or {}).get("no_copy")):
+                    cmd += ["--no-copy"]
+                if bool((data or {}).get("reuse_copy")):
+                    cmd += ["--reuse-copy"]
+                for key, flag in (("text_model", "--text-model"), ("text_fallbacks", "--text-fallbacks")):
+                    val = str((data or {}).get(key) or "").strip()
+                    if val:
+                        cmd += [flag, val]
+                try:
+                    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
+                except subprocess.TimeoutExpired:
+                    return _error(self, 500, "Timeout ao enriquecer com Gemini (60 min).")
+                out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+                return _json_response(self, 200, {"ok": proc.returncode == 0, "output": out[-12000:], "error": "" if proc.returncode == 0 else out[-3000:]})
+            finally:
+                _end_postop()
 
         if path == "/api/youtube-copy":
-            manifest_raw = str((data or {}).get("manifest") or "").strip()
-            clip_id = str((data or {}).get("clip_id") or "").strip()
-            use_gemini = bool((data or {}).get("use_gemini"))
-            force = bool((data or {}).get("force"))
-            if not manifest_raw or not clip_id:
-                return _error(self, 400, "manifest e clip_id são obrigatórios.")
+            if not _begin_postop():
+                return _error(self, 409, "Já há um job em execução. Aguarde antes de gerar copy.")
             try:
-                manifest_path = _safe_manifest_path(manifest_raw)
-            except Exception as e:
-                return _error(self, 400, str(e))
-            try:
-                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except Exception:
-                return _error(self, 400, "manifest.json inválido.")
-            clips = manifest_data.get("clips", {}) or {}
-            entry = clips.get(clip_id)
-            if not isinstance(entry, dict):
-                return _error(self, 404, "Clip não encontrado no manifest.")
-            out = str(entry.get("output_path") or "")
-            if not out:
-                return _error(self, 400, "Clip sem output_path no manifest.")
-            clip_dir = Path(out).resolve().parent
-            try:
-                clip_dir.relative_to(OUTPUT_DIR.resolve())
-            except Exception:
-                return _error(self, 400, "Caminho do clipe fora de output/.")
-            meta_path = clip_dir / "metadata.json"
-            meta: dict = {}
-            if meta_path.exists():
+                manifest_raw = str((data or {}).get("manifest") or "").strip()
+                clip_id = str((data or {}).get("clip_id") or "").strip()
+                use_gemini = bool((data or {}).get("use_gemini"))
+                force = bool((data or {}).get("force"))
+                if not manifest_raw or not clip_id:
+                    return _error(self, 400, "manifest e clip_id são obrigatórios.")
                 try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    manifest_path = _safe_manifest_path(manifest_raw)
+                except Exception as e:
+                    return _error(self, 400, str(e))
+                try:
+                    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
                 except Exception:
-                    meta = {}
-            # enrich meta with manifest/video context for better copy generation
-            video = manifest_data.get("video") if isinstance(manifest_data.get("video"), dict) else {}
-            meta.setdefault("clip_id", clip_id)
-            meta.setdefault("title", entry.get("title", ""))
-            meta.setdefault("category", entry.get("category", ""))
-            meta.setdefault("hook", entry.get("hook", ""))
-            meta.setdefault("context", entry.get("context", ""))
-            meta.setdefault("video_url", manifest_data.get("url", ""))
-            meta.setdefault("source_title", video.get("title", ""))
-            meta.setdefault("channel", video.get("channel", ""))
-            meta.setdefault("video_id", video.get("video_id", ""))
+                    return _error(self, 400, "manifest.json inválido.")
+                clips = manifest_data.get("clips", {}) or {}
+                entry = clips.get(clip_id)
+                if not isinstance(entry, dict):
+                    return _error(self, 404, "Clip não encontrado no manifest.")
+                out = str(entry.get("output_path") or "")
+                if not out:
+                    return _error(self, 400, "Clip sem output_path no manifest.")
+                clip_dir = Path(out).resolve().parent
+                try:
+                    clip_dir.relative_to(OUTPUT_DIR.resolve())
+                except Exception:
+                    return _error(self, 400, "Caminho do clipe fora de output/.")
+                meta_path = clip_dir / "metadata.json"
+                meta: dict = {}
+                if meta_path.exists():
+                    try:
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        meta = {}
+                # enrich meta with manifest/video context for better copy generation
+                video = manifest_data.get("video") if isinstance(manifest_data.get("video"), dict) else {}
+                meta.setdefault("clip_id", clip_id)
+                meta.setdefault("title", entry.get("title", ""))
+                meta.setdefault("category", entry.get("category", ""))
+                meta.setdefault("hook", entry.get("hook", ""))
+                meta.setdefault("context", entry.get("context", ""))
+                meta.setdefault("video_url", manifest_data.get("url", ""))
+                meta.setdefault("source_title", video.get("title", ""))
+                meta.setdefault("channel", video.get("channel", ""))
+                meta.setdefault("video_id", video.get("video_id", ""))
 
-            try:
-                from cortes.outputs.copy_pack import build_youtube_copy, load_youtube_copy, save_youtube_copy_to_metadata_file, improve_with_gemini, youtube_manifest_summary
-                existing = load_youtube_copy(meta)
-                if existing and not force and not use_gemini:
-                    return _json_response(self, 200, {"ok": True, "clip_id": clip_id, "youtube": existing, "metadata_path": str(meta_path), "cached": True})
+                try:
+                    from cortes.outputs.copy_pack import build_youtube_copy, load_youtube_copy, save_youtube_copy_to_metadata_file, improve_with_gemini, youtube_manifest_summary
+                    existing = load_youtube_copy(meta)
+                    if existing and not force and not use_gemini:
+                        return _json_response(self, 200, {"ok": True, "clip_id": clip_id, "youtube": existing, "metadata_path": str(meta_path), "cached": True})
 
-                youtube_copy = build_youtube_copy(meta)
-                if use_gemini:
-                    base = existing if (existing and not force) else youtube_copy
-                    youtube_copy = improve_with_gemini(base, meta)
+                    youtube_copy = build_youtube_copy(meta)
+                    if use_gemini:
+                        base = existing if (existing and not force) else youtube_copy
+                        youtube_copy = improve_with_gemini(base, meta)
 
-                meta_saved = save_youtube_copy_to_metadata_file(meta_path, youtube_copy)
-                meta_saved["youtube_status"] = "done"
-                meta_saved["youtube_error"] = ""
-                meta_saved["youtube_updated_at"] = youtube_copy.get("generated_at") or now_iso()
-                tmp_meta = meta_path.with_suffix(".json.tmp")
-                tmp_meta.write_text(json.dumps(meta_saved, ensure_ascii=False, indent=2), encoding="utf-8")
-                tmp_meta.replace(meta_path)
-                # persist summary into manifest too
-                entry["youtube"] = youtube_manifest_summary(youtube_copy)
-                entry["youtube_status"] = "done"
-                entry["youtube_error"] = ""
-                clips[clip_id] = entry
-                manifest_data["clips"] = clips
-                manifest_data["updated_at"] = now_iso()
-                tmp = manifest_path.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
-                tmp.replace(manifest_path)
+                    meta_saved = save_youtube_copy_to_metadata_file(meta_path, youtube_copy)
+                    meta_saved["youtube_status"] = "done"
+                    meta_saved["youtube_error"] = ""
+                    meta_saved["youtube_updated_at"] = youtube_copy.get("generated_at") or now_iso()
+                    tmp_meta = meta_path.with_suffix(".json.tmp")
+                    tmp_meta.write_text(json.dumps(meta_saved, ensure_ascii=False, indent=2), encoding="utf-8")
+                    tmp_meta.replace(meta_path)
+                    # persist summary into manifest too
+                    entry["youtube"] = youtube_manifest_summary(youtube_copy)
+                    entry["youtube_status"] = "done"
+                    entry["youtube_error"] = ""
+                    clips[clip_id] = entry
+                    manifest_data["clips"] = clips
+                    manifest_data["updated_at"] = now_iso()
+                    tmp = manifest_path.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                    tmp.replace(manifest_path)
 
-                return _json_response(self, 200, {"ok": True, "clip_id": clip_id, "youtube": youtube_copy, "metadata_path": str(meta_path), "cached": False})
-            except Exception as e:
-                return _error(self, 500, str(e))
+                    return _json_response(self, 200, {"ok": True, "clip_id": clip_id, "youtube": youtube_copy, "metadata_path": str(meta_path), "cached": False})
+                except Exception as e:
+                    return _error(self, 500, str(e))
+            finally:
+                _end_postop()
 
         if path == "/api/cancel":
             from cortes.utils.subprocessx import terminate_current_process

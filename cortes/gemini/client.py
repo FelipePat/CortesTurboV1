@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -125,6 +126,32 @@ def _short_error_body(raw: bytes) -> str:
     return text
 
 
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        sec = float(raw)
+        if sec >= 0:
+            return min(sec, 60.0)
+    except Exception:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(raw)
+        if dt is not None:
+            import datetime as _dt
+            now = _dt.datetime.now(dt.tzinfo) if dt.tzinfo else _dt.datetime.utcnow()
+            sec = (dt - now).total_seconds()
+            if sec >= 0:
+                return min(sec, 60.0)
+    except Exception:
+        pass
+    return None
+
+
 def _post_generate_content(
     *,
     model: str,
@@ -132,32 +159,58 @@ def _post_generate_content(
     body: dict[str, Any],
     timeout: int = 90,
 ) -> dict[str, Any]:
+    import time as _time
+
     url = f"{API_BASE}/{model}:generateContent"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as e:
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    last_err: Exception | None = None
+    max_attempts = 4
+    for attempt in range(1, max_attempts + 1):
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+            method="POST",
+        )
         try:
-            detail_raw = e.read()
-        except Exception:
-            detail_raw = b""
-        detail = _short_error_body(detail_raw)[:700]
-        raise RuntimeError(f"HTTP {e.code}: {detail}".strip()) from e
-    except Exception as e:
-        raise RuntimeError(f"Falha ao chamar Gemini API: {e}") from e
-    try:
-        return json.loads(raw)
-    except Exception as e:
-        raise RuntimeError("Gemini API retornou resposta que não é JSON válido.") from e
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return json.loads(raw)
+            except Exception as e:
+                raise RuntimeError("Gemini API retornou resposta que não é JSON válido.") from e
+        except urllib.error.HTTPError as e:
+            try:
+                detail_raw = e.read()
+            except Exception:
+                detail_raw = b""
+            detail = _short_error_body(detail_raw)[:700]
+            msg = f"HTTP {e.code}: {detail}".strip()
+            last_err = RuntimeError(msg)
+            retryable = int(getattr(e, "code", 0) or 0) == 429 or int(getattr(e, "code", 0) or 0) >= 500
+            if retryable and attempt < max_attempts:
+                retry_after = _retry_after_seconds(e.headers.get("Retry-After") if getattr(e, "headers", None) else None)
+                delay = retry_after if retry_after is not None else min(2 ** (attempt - 1), 8)
+                print(f"[gemini] {_redact(msg, api_key)}; retry {attempt}/{max_attempts - 1} em {delay:.1f}s", file=sys.stderr)
+                _time.sleep(delay)
+                continue
+            raise last_err from e
+        except Exception as e:
+            msg = _redact(str(e), api_key)
+            last_err = RuntimeError(f"Falha ao chamar Gemini API: {msg}")
+            # timeout/erro transitório de rede
+            if attempt < max_attempts:
+                delay = min(2 ** (attempt - 1), 8)
+                print(f"[gemini] erro transitório ({msg[:200]}); retry {attempt}/{max_attempts - 1} em {delay:.1f}s", file=sys.stderr)
+                _time.sleep(delay)
+                continue
+            raise last_err from e
+    if last_err:
+        raise last_err
+    raise RuntimeError("Falha ao chamar Gemini API.")
 
 
 def _extract_text(payload: dict[str, Any]) -> str:

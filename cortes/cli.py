@@ -411,12 +411,29 @@ def cmd_thumbs(args: argparse.Namespace) -> int:
                 meta = read_json(meta_path)
             except Exception:
                 meta = {}
+        start_raw = meta.get("start_sec", entry.get("start_sec"))
+        end_raw = meta.get("end_sec", entry.get("end_sec"))
+        if start_raw is None or end_raw is None or str(start_raw).strip() == "" or str(end_raw).strip() == "":
+            print(f"[FAIL] {clip_id}: início/fim ausentes em metadata/manifest (não vou usar 0.0 silenciosamente)")
+            fail_count += 1
+            entry["thumbnail_status"] = "failed"
+            entry["thumbnail"] = {"ok": False, "error": "start/end ausentes no metadata/manifest"}
+            continue
+        try:
+            start_sec = float(start_raw)
+            end_sec = float(end_raw)
+        except Exception:
+            print(f"[FAIL] {clip_id}: início/fim inválidos em metadata/manifest")
+            fail_count += 1
+            entry["thumbnail_status"] = "failed"
+            entry["thumbnail"] = {"ok": False, "error": "start/end inválidos no metadata/manifest"}
+            continue
         clip = Clip(
             id=clip_id,
             category=str(meta.get("category") or entry.get("category") or "unknown"),
             title=str(meta.get("title") or entry.get("title") or clip_id),
-            start_sec=float(meta.get("start_sec") or 0.0),
-            end_sec=float(meta.get("end_sec") or 0.0),
+            start_sec=start_sec,
+            end_sec=end_sec,
             hook=str(meta.get("hook") or ""),
             context=str(meta.get("context") or ""),
         )

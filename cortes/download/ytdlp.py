@@ -24,9 +24,9 @@ def _yt_dlp_base_cmd() -> list[str]:
     return yt_dlp_base_cmd()
 
 
-def get_video_info(url: str) -> tuple[dict, CmdResult]:
+def get_video_info(url: str, *, timeout: int = 180) -> tuple[dict, CmdResult]:
     cmd = _yt_dlp_base_cmd() + ["--dump-single-json", "--no-playlist", url]
-    res = run_cmd(cmd, timeout=180)
+    res = run_cmd(cmd, timeout=timeout)
     if not res.ok:
         return {}, res
     try:

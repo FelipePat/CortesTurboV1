@@ -7,7 +7,7 @@
 - **Atualizado em:** 2026-12-24
 - **Versão de partida:** v0.6.5 (branch local `sync/v0.6.5`, commit base `117c927` + docs do laudo/revisão)
 - **Versão alvo:** v1.0.0
-- **Próximo passo:** Fase 0 (em andamento) — T01/T02/T03/T04/T05/T06/T07/T08/T09/T11/T12 implementados localmente (116 passed; T01/T02 no commit `b22794e`, demais pendentes de commit/revisão). Próximo: T10 (depende de D1) e validar T09/CA21 no fechamento da Fase 0. Decisões D1–D5 pendentes com o dono.
+- **Próximo passo:** Fase 0/1 (em andamento) — T01–T09/T11–T19 implementados localmente (121 passed; T01/T02 no commit `b22794e`, demais pendentes de commit/revisão). Próximo: T10 (depende de D1) e validar T09/CA21 no fechamento da Fase 0; depois seguir Fase 1 (T20+). Decisões D1–D5 já tomadas (D1 aguarda ação de publicação no momento certo).
 
 ## Objetivo
 
@@ -109,7 +109,7 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 | T06 | [x] Job ativo persistido (`DATA_DIR/jobs/job_state.json` atômico), reconciliação no boot com `manifest.json`, UI oferece retomar, limpeza de temporários órfãos | P1-4 | M |
 | T07 | [x] `.gitignore` com `.env`/`.env.*` (exceto `.env.example`), criar `.env.example` sem valores, `app.zip` sem `.env*` | P1-5, ACH-07, P2-18 | P |
 | T08 | [x] `resume` (CLI e web) preserva `manifest["config"]`; só flags explícitas sobrescrevem | P1-6 | P |
-| T09 | Versão única: flags `python -m cortes --version` e launcher `--version`; build falha se `cortes`/`launcher`/versão divergirem; HTML sem hard-code; fallback de `/` usa `__version__`; rodapé/poll coerentes | P1-7, ACH-13 | P |
+| T09 | [x] Versão única: flags `python -m cortes --version` e launcher `--version`; build falha se `cortes`/`launcher`/versão divergirem; HTML sem hard-code; fallback de `/` usa `__version__`; rodapé/poll coerentes | P1-7, ACH-13 | P |
 | T10 | Rastreabilidade Git/release (**depende de D1**): publicar `sync/v0.6.5` e integrar em `main`; tratar tags `v0.6.0`–`v0.6.5`; fluxo único oficial de release no README | P0-4, ACH-02, P3-13 | M |
 | T11 | [x] Suíte mínima P1: dry-run de `run_job`, `build_cut_command`, rotas mutantes do servidor (CSRF/token), `ensure_app` rollback | P1-8, ACH-08 | M |
 | T12 | [x] Launcher: `SingleInstance` com `use_last_error=True` + `ctypes.get_last_error()`; encerramento de órfão validando imagem/caminho do PID | P1-1, P1-2 | P |
@@ -118,13 +118,13 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 
 | ID | Tarefa | Origem | Esforço |
 |---|---|---|---|
-| T13 | Parse/“Validar cortes” sem rede bloqueante (metadados opcionais com timeout curto ≤ 10 s ou só quando essencial; aviso se offline); timeouts do frontend alinhados ao servidor em `/api/parse` e `/api/youtube-copy` | P2-8, ACH-04 | M |
-| T14 | Pós-job (`/api/thumbs`, `/api/ai-enrich`, `/api/youtube-copy` com Gemini) na mesma fila/lock, com progresso/cancelamento ou `409` quando ocupado; timeouts do frontend ≥ servidor | P2-7, ACH-06 | M |
-| T15 | Fallback de manifest restrito ao layout do vídeo/job (não pegar o `manifest.json` mais recente de outro vídeo por `mtime`) | P2-9 | P |
-| T16 | UI: invalidação de cache de thumbnail/copy e ao apagar clipe; `restoreActiveJob` cobre os estados do servidor; polling com backoff e parada após N falhas | P2-10, P3-4, P3-5 | P |
-| T17 | `thumb_base.png` escrito atomicamente (`.tmp` + `os.replace`) | P2-11 | P |
-| T18 | Cliente Gemini com retry/backoff exponencial para 429/5xx/timeout respeitando `Retry-After`, com logs redigidos | P2-12 | P |
-| T19 | `thumbs` sem fallback silencioso para `0.0` quando falta início/fim; `batch` com paridade de perfis/overrides do `run` | P2-13, P2-21 | P |
+| T13 | [x] Parse/“Validar cortes” sem rede bloqueante (metadados opcionais com timeout curto ≤ 10 s ou só quando essencial; aviso se offline); timeouts do frontend alinhados ao servidor em `/api/parse` e `/api/youtube-copy` | P2-8, ACH-04 | M |
+| T14 | [x] Pós-job (`/api/thumbs`, `/api/ai-enrich`, `/api/youtube-copy` com Gemini) na mesma fila/lock, com progresso/cancelamento ou `409` quando ocupado; timeouts do frontend ≥ servidor | P2-7, ACH-06 | M |
+| T15 | [x] Fallback de manifest restrito ao layout do vídeo/job (não pegar o `manifest.json` mais recente de outro vídeo por `mtime`) | P2-9 | P |
+| T16 | [x] UI: invalidação de cache de thumbnail/copy e ao apagar clipe; `restoreActiveJob` cobre os estados do servidor; polling com backoff e parada após N falhas | P2-10, P3-4, P3-5 | P |
+| T17 | [x] `thumb_base.png` escrito atomicamente (`.tmp` + `os.replace`) | P2-11 | P |
+| T18 | [x] Cliente Gemini com retry/backoff exponencial para 429/5xx/timeout respeitando `Retry-After`, com logs redigidos | P2-12 | P |
+| T19 | [x] `thumbs` sem fallback silencioso para `0.0` quando falta início/fim; `batch` com paridade de perfis/overrides do `run` | P2-13, P2-21 | P |
 | T20 | `runner.py`: remover blocos mortos/`__import__` dinâmico, unificar comando FFmpeg do fallback 2-pass, reduzir estado global | P2-17, P3-9 | M |
 | T21 | Testes de parsing: `gemini_parser`/`normalize` (matriz de formatos e erros) e `timeparse` sem falso positivo de “a” | P3-3, P1-8 | P |
 | T22 | Testes de mídia: args de FFmpeg, ASS/escape/cache, framing/`speaker_crop`, thumbnails, BGM, probe | P1-8 | M |
@@ -199,6 +199,8 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 - **2026-12-24 — D2–D5 decididos pelo dono:** D2=a (Ed25519 do update.json na V1.0; chave privada em segredo do CI/repo quando houver publicação), D3=a (Authenticode adiado para 1.x), D4=a (manter runtime completo na V1.0), D5=uso pessoal sem licença pública (mas com `THIRD-PARTY` dos componentes no release).
 
 - **2026-12-24 — T03/T04/T06/T11 (Dev, pendente de commit):** updater/manifesto/asset só HTTPS + host permitido (allowlist GitHub; loopback aceito só para testes locais explícitos), `min_launcher` fail-closed em validação/compatibilidade, `fetch_text/json` com limite de bytes e `download_file` sem aceitar `.part` em 416 sem prova forte de SHA/tamanho esperado. `--finish-launcher-update` agora exige alvo canônico (`LauncherPaths.launcher_exe`) + SHA-256 esperado do manifesto, loga divergência e retorna != 0 sem sobrescrever; sucesso via `.new` + `os.replace` e relança. Servidor persiste estado de jobs em `DATA_DIR/jobs/job_state.json` (atômico), reconcilia job `running` como `interrupted` no boot, expõe em `/api/jobs/active` para retomada e limpa temporários órfãos (`*.tmp.mp4`/áudio/ASS tmp) no boot e ao fim do job. Testes adicionados/ajustados: `tests/test_fsutil.py`, `tests/test_updater.py`, `tests/test_build_release.py`, `tests/test_launcher_startup.py`, `tests/test_server.py`, `tests/test_pipeline_min.py`. Evidência: `python -m pytest -q` → 116 passed.
+
+- **2026-12-24 — T13–T19 (Dev, Fase 1 parcial, pendente de commit):** T13: `get_video_info` passou a aceitar timeout; dry-run/parse usa timeout curto (10s) e modo opcional (não bloqueia offline) em `runner._resolve_video_meta`; frontend alinhou timeout de `/api/parse` e `/api/youtube-copy` para 300s (>= servidor). T14: `/api/thumbs`, `/api/ai-enrich` e `/api/youtube-copy` retornam 409 quando há job ativo/operação pós-job em curso (guard `_begin_postop`/`_is_busy`) e liberam flag no `finally`; evita escrita concorrente no manifest. T15: fallback de manifest em `/api/jobs/<id>` restrito ao `layout` do próprio job (removeu busca por `mtime` em outro vídeo). T16: frontend invalida cache de thumb/copy ao apagar e ao atualizar thumbs, assinatura de arquivos inclui thumb/prompt/publish/status, `restoreActiveJob` cobre `running/interrupted/done/failed/cancelled`, polling com backoff e parada após 8 falhas. T17: `thumb_base.png` gravado atomicamente (`.tmp` + `os.replace`). T18: cliente Gemini com retry/backoff exponencial para 429/5xx/timeout respeitando `Retry-After`, logs redigidos. T19: `cortes thumbs` falha com erro claro quando start/end estão ausentes/inválidos (sem fallback silencioso para 0.0). Evidência: `python -m pytest -q` → 121 passed; `node --check frontend/app.js` ok.
 
 ## Decisões pendentes
 

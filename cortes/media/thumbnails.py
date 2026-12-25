@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, asdict
+import os
 from pathlib import Path
 from typing import Any
 
@@ -375,9 +376,11 @@ def prepare_thumbnail(
 
     best, method = select_best_frame(valid_candidates, config)
     thumb_path = clip_dir / "thumb_base.png"
-    # copy/replace
+    # copy/replace (atomic)
     data = best.path.read_bytes()
-    thumb_path.write_bytes(data)
+    tmp_thumb = thumb_path.with_suffix(".png.tmp")
+    tmp_thumb.write_bytes(data)
+    os.replace(str(tmp_thumb), str(thumb_path))
 
     # Cleanup candidates (keep only base)
     for c in candidates:

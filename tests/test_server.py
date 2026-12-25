@@ -861,3 +861,161 @@ def test_cleanup_orphan_temp_files_on_boot(live_server):
     assert not tmp_ass.exists()
     assert final_mp4.exists()
     assert str(tmp_mp4) in removed
+
+
+def test_parse_dry_run_local_source_offline_no_yt_dlp(live_server, tmp_path: Path, monkeypatch):
+    """T13/CA6: parse dry-run com fonte local não deve chamar yt-dlp e responde offline."""
+    base, _, _, _ = live_server
+    src = tmp_path / "fonte.mp4"
+    src.write_bytes(b"fake")
+    gemini = (
+        "## Shorts (9:16)\n"
+        "- Título: Clip teste\n"
+        "  Tempo: 00:10 - 00:40\n"
+        "  Por que funciona: teste\n"
+    )
+
+    calls = {}
+
+    def fake_get_video_info(url, *, timeout=180):
+        calls["called"] = calls.get("called", 0) + 1
+        calls["timeout"] = timeout
+        return {}, type("R", (), {"ok": False, "output": "should not be called"})()
+
+    monkeypatch.setattr("cortes.pipeline.runner.get_video_info", fake_get_video_info)
+
+    status, _, payload = _post(
+        base,
+        "/api/parse",
+        payload={"source_file": str(src), "gemini_text": gemini, "only": "all"},
+    )
+    assert status == 200
+    assert calls.get("called", 0) == 0
+    assert isinstance(payload.get("clips"), list)
+    assert len(payload["clips"]) == 1
+    assert payload["clips"][0]["id"] == "S001"
+    assert payload.get("errors") == []
+
+
+def test_parse_dry_run_url_uses_short_timeout_and_warns(live_server, tmp_path: Path, monkeypatch):
+    """T13/CA6: parse com URL usa timeout curto (<=10s) e não bloqueia quando yt-dlp falha."""
+    base, _, _, _ = live_server
+    gemini = (
+        "## Shorts (9:16)\n"
+        "- Título: Clip teste\n"
+        "  Tempo: 00:10 - 00:40\n"
+        "  Por que funciona: teste\n"
+    )
+
+    seen = {}
+
+    def fake_get_video_info(url, *, timeout=180):
+        seen["timeout"] = timeout
+        seen["url"] = url
+        return {}, type("R", (), {"ok": False, "output": "network down"})()
+
+    monkeypatch.setattr("cortes.pipeline.runner.get_video_info", fake_get_video_info)
+
+    status, _, payload = _post(
+        base,
+        "/api/parse",
+        payload={"url": "https://www.youtube.com/watch?v=VIDEO_ID", "gemini_text": gemini, "only": "all"},
+    )
+    assert status == 200
+    assert seen.get("timeout") == 10
+    assert len(payload.get("clips", [])) == 1
+    assert payload.get("errors") == []
+    warnings = payload.get("warnings") or []
+    assert any("indispon" in str(w).lower() for w in warnings), warnings
+
+
+def test_postops_return_409_when_job_running(live_server):
+    """T14/CA7: thumbs/ai-enrich/youtube-copy bloqueiam com 409 quando há job ativo."""
+    base, _, _, _ = live_server
+    with server._job_lock:
+        server._jobs["jobrunning"] = {"job_id": "jobrunning", "status": "running", "phase": "rendering"}
+    try:
+        for path, payload in [
+            ("/api/thumbs", {"manifest": "output/x/manifest.json"}),
+            ("/api/ai-enrich", {"manifest": "output/x/manifest.json"}),
+            ("/api/youtube-copy", {"manifest": "output/x/manifest.json", "clip_id": "S001"}),
+        ]:
+            status, _, body = _post(base, path, payload=payload)
+            assert status == 409, (path, status, body)
+    finally:
+        with server._job_lock:
+            server._jobs.pop("jobrunning", None)
+
+
+def test_thumb_base_written_atomically(tmp_path, monkeypatch):
+    """T17: thumb_base.png usa escrita atômica (.tmp + replace)."""
+    from cortes.media import thumbnails as th
+
+    # cria um frame candidato falso
+    clip_dir = tmp_path / "clip"
+    clip_dir.mkdir()
+    clip_mp4 = clip_dir / "clip.mp4"
+    clip_mp4.write_bytes(b"fake")
+
+    # monkeypatch probe/extract/select
+    monkeypatch.setattr(th, "_probe_duration", lambda p: 10.0)
+    def fake_extract(src, t, out):
+        out.write_bytes(b"PNGDATA")
+        return True, ""
+    monkeypatch.setattr(th, "_extract_frame", fake_extract)
+
+    replaced = []
+    real_replace = th.os.replace
+    def spy_replace(src, dst):
+        replaced.append((str(src), str(dst)))
+        return real_replace(src, dst)
+    monkeypatch.setattr(th.os, "replace", spy_replace)
+
+    from cortes.models import Clip
+    clip = Clip(id="S001", category="short", title="t", start_sec=0.0, end_sec=5.0, hook="", context="")
+    from cortes.config import RenderConfig
+    config = RenderConfig()
+    config.thumb_candidates = 1
+    config.thumb_offset_sec = 1.0
+    config.thumb_step_sec = 2.0
+    res = th.prepare_thumbnail(clip=clip, clip_video_path=clip_mp4, clip_dir=clip_dir, config=config, video_title="v", url="")
+    assert res.ok is True
+    assert (clip_dir / "thumb_base.png").exists()
+    thumb_repls = [(src, dst) for src, dst in replaced if dst.endswith("thumb_base.png")]
+    assert thumb_repls, replaced
+    src, dst = thumb_repls[-1]
+    assert src.endswith(".tmp")
+    assert not (clip_dir / "thumb_base.png.tmp").exists()
+
+
+def test_gemini_retry_backoff_respects_retry_after(monkeypatch):
+    """T18: retry/backoff exponencial para 429/5xx/timeout respeitando Retry-After."""
+    import io
+    import urllib.error
+    from cortes.gemini import client as gc
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    sleeps = []
+    monkeypatch.setattr(gc._post_generate_content.__globals__["_time"] if False else __import__("time"), "sleep", lambda s: sleeps.append(s))
+
+    calls = {"n": 0}
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return b'{"candidates":[{"content":{"parts":[{"text":"{\\"ok\\":true}"}]}}]}'
+
+    def fake_urlopen(req, timeout=90):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise urllib.error.HTTPError(req.full_url, 429, "rate", hdrs={"Retry-After": "1"}, fp=io.BytesIO(b'{"error":{"message":"slow down"}}'))
+        return FakeResp()
+
+    monkeypatch.setattr(gc.urllib.request, "urlopen", fake_urlopen)
+    data = gc._post_generate_content(model="m", api_key="fake-key", body={"contents": []}, timeout=1)
+    assert data["candidates"][0]["content"]["parts"][0]["text"] == '{"ok":true}'
+    assert calls["n"] == 2
+    assert sleeps == [1.0]
