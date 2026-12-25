@@ -160,34 +160,9 @@ def _render_index_html(raw: bytes) -> bytes:
     return text.encode("utf-8")
 
 
-_postop_lock = threading.Lock()
-_postop_active = 0
-
-
-def _begin_postop() -> bool:
-    global _postop_active
-    with _job_lock:
-        if any(j.get("status") == "running" for j in _jobs.values()):
-            return False
-        with _postop_lock:
-            if _postop_active > 0:
-                return False
-            _postop_active += 1
-            return True
-
-
-def _end_postop() -> None:
-    global _postop_active
-    with _postop_lock:
-        _postop_active = max(0, _postop_active - 1)
-
-
 def _is_busy() -> bool:
     with _job_lock:
-        running = any(j.get("status") == "running" for j in _jobs.values())
-    with _postop_lock:
-        postop = _postop_active > 0
-    return running or postop
+        return any(j.get("status") == "running" for j in _jobs.values())
 
 
 def _active_job() -> dict | None:
@@ -560,8 +535,9 @@ def _safe_manifest_path(manifest_value: str) -> Path:
 
 
 def _job_public(job: dict) -> dict:
-    return {
+    out = {
         "job_id": job.get("job_id"),
+        "kind": job.get("kind", "render"),
         "status": job.get("status"),
         "manifest": job.get("manifest", ""),
         "layout": job.get("layout", ""),
@@ -578,19 +554,24 @@ def _job_public(job: dict) -> dict:
         "eta_sec": job.get("eta_sec", None),
         "current_clip": job.get("current_clip", ""),
     }
+    # resultado de pós-jobs (ex.: youtube-copy) para compatibilidade/polling
+    if job.get("result") is not None:
+        out["result"] = job.get("result")
+    return out
 
 
-def _start_job(target, *args) -> str:
+def _start_job(target, *args, kind: str = "render", manifest: str = "", meta: dict | None = None) -> str:
     from cortes.utils.subprocessx import clear_cancel
     with _job_lock:
         for j in _jobs.values():
             if j.get("status") == "running":
                 raise RuntimeError("RUNNING")
         job_id = uuid.uuid4().hex[:12]
-        _jobs[job_id] = {
+        job = {
             "job_id": job_id,
+            "kind": str(kind or "render"),
             "status": "running",
-            "manifest": "",
+            "manifest": str(manifest or ""),
             "layout": "",
             "processed": 0,
             "skipped": 0,
@@ -604,47 +585,50 @@ def _start_job(target, *args) -> str:
             "elapsed_sec": 0.0,
             "eta_sec": None,
             "current_clip": "",
+            "result": None,
         }
+        if isinstance(meta, dict):
+            for k, v in meta.items():
+                if k not in job:
+                    job[k] = v
+        _jobs[job_id] = job
     clear_cancel()
     _persist_jobs_state()
 
-    def _mark_persist():
-        progress_cb._last_persist = 0.0  # type: ignore[attr-defined]
-
     def progress_cb(update: dict) -> None:
         with _job_lock:
-            job = _jobs.get(job_id)
-            if not job or job.get("status") != "running":
+            cur = _jobs.get(job_id)
+            if not cur or cur.get("status") != "running":
                 return
-            for k in ["phase", "started_at", "elapsed_sec", "eta_sec", "current_clip", "processed", "skipped", "failed", "total", "manifest", "layout"]:
+            for k in ["phase", "started_at", "elapsed_sec", "eta_sec", "current_clip", "processed", "skipped", "failed", "total", "manifest", "layout", "result"]:
                 if k in update and update[k] is not None:
-                    job[k] = update[k]
-            _jobs[job_id] = job
+                    cur[k] = update[k]
+            _jobs[job_id] = cur
 
-        # persistência throttled
         now = time.time()
         if now - getattr(progress_cb, "_last_persist", 0.0) >= 2.0 or str(update.get("phase") or "") in {"done", "failed", "cancelled"}:
             progress_cb._last_persist = now  # type: ignore[attr-defined]
             _persist_jobs_state()
+    progress_cb._last_persist = 0.0  # type: ignore[attr-defined]
 
     def worker():
         try:
             result = target(*args, progress_cb=progress_cb)
             with _job_lock:
-                job = _jobs.get(job_id, {})
-                if job.get("status") == "cancelled":
+                cur = _jobs.get(job_id, {})
+                if cur.get("status") == "cancelled":
                     return
                 if isinstance(result, dict) and result.get("cancelled"):
-                    job.update({"status": "cancelled", "phase": "cancelled", "eta_sec": 0.0})
-                    if not job.get("error"):
-                        job["error"] = "Cancelado pelo usuário."
+                    cur.update({"status": "cancelled", "phase": "cancelled", "eta_sec": 0.0})
+                    if not cur.get("error"):
+                        cur["error"] = "Cancelado pelo usuario."
                 else:
-                    job.update({"status": "done", "phase": "done", "eta_sec": 0.0})
+                    cur.update({"status": "done", "phase": "done", "eta_sec": 0.0})
                 if isinstance(result, dict):
-                    for k in ["manifest", "layout", "processed", "skipped", "failed", "total", "errors", "warnings", "phase", "started_at", "elapsed_sec", "eta_sec", "current_clip"]:
+                    for k in ["manifest", "layout", "processed", "skipped", "failed", "total", "errors", "warnings", "phase", "started_at", "elapsed_sec", "eta_sec", "current_clip", "result"]:
                         if k in result:
-                            job[k] = result[k]
-                _jobs[job_id] = job
+                            cur[k] = result[k]
+                _jobs[job_id] = cur
             _persist_jobs_state()
             _cleanup_orphan_temp_files()
         except Exception as e:  # noqa: BLE001
@@ -652,19 +636,38 @@ def _start_job(target, *args) -> str:
             if isinstance(e, JobError):
                 msg = str(e)
             with _job_lock:
-                job = _jobs.get(job_id, {})
-                if job.get("status") == "cancelled":
-                    _persist_jobs_state()
-                    _cleanup_orphan_temp_files()
-                    return
-                job.update({"status": "failed", "error": msg[:1000], "phase": "failed", "eta_sec": None})
-                _jobs[job_id] = job
+                cur = _jobs.get(job_id, {})
+                was_cancelled = cur.get("status") == "cancelled"
+                if not was_cancelled:
+                    cur.update({"status": "failed", "error": msg[:1000], "phase": "failed", "eta_sec": None})
+                    _jobs[job_id] = cur
             _persist_jobs_state()
             _cleanup_orphan_temp_files()
+            if was_cancelled:
+                return
 
     t = threading.Thread(target=worker, daemon=True, name=f"cortes-job-{job_id}")
     t.start()
     return job_id
+
+
+def _wait_job(job_id: str, timeout_sec: float) -> dict:
+    deadline = time.time() + max(1.0, float(timeout_sec))
+    while time.time() < deadline:
+        with _job_lock:
+            job = dict(_jobs.get(job_id) or {})
+        if not job:
+            return {"status": "missing", "error": "Job nao encontrado."}
+        if job.get("status") != "running":
+            return job
+        time.sleep(0.2)
+    with _job_lock:
+        job = dict(_jobs.get(job_id) or {})
+    return job
+
+
+def _start_postop_job(kind: str, manifest: str, runner) -> str:
+    return _start_job(runner, kind=kind, manifest=str(manifest or ""))
 
 
 def _run_job_payload(data: dict, dry_run: bool, progress_cb=None) -> dict:
@@ -1168,152 +1171,204 @@ class Handler(BaseHTTPRequestHandler):
             return _json_response(self, 202, {"job_id": job_id, "status": "running"})
 
         if path == "/api/thumbs":
-            if not _begin_postop():
-                return _error(self, 409, "Já há um job em execução. Aguarde ou cancele antes de gerar thumbnails.")
+            if _is_busy():
+                return _error(self, 409, "Ja ha um job em execucao. Aguarde ou cancele antes de gerar thumbnails.")
             try:
-                try:
-                    manifest = _safe_manifest_path(str(data.get("manifest") or ""))
-                except ValueError as e:
-                    return _error(self, 400, str(e))
-                cmd = [sys.executable, "-m", "cortes", "thumbs", "--manifest", str(manifest)]
-                only = str(data.get("only") or "").strip()
-                if only:
-                    cmd += ["--only", only]
-                if bool(data.get("force")):
-                    cmd += ["--force"]
-                try:
-                    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
-                except subprocess.TimeoutExpired:
-                    return _error(self, 500, "Timeout ao gerar thumbnails (10 min).")
+                manifest = _safe_manifest_path(str(data.get("manifest") or ""))
+            except ValueError as e:
+                return _error(self, 400, str(e))
+            cmd = [sys.executable, "-m", "cortes", "thumbs", "--manifest", str(manifest)]
+            only = str(data.get("only") or "").strip()
+            if only:
+                cmd += ["--only", only]
+            if bool(data.get("force")):
+                cmd += ["--force"]
+            def run_thumbs(progress_cb=None):
+                if progress_cb:
+                    progress_cb({"phase": "thumbs", "manifest": str(manifest), "current_clip": "gerando thumbnails"})
+                from cortes.utils.subprocessx import run_cmd
+                proc = run_cmd(cmd, cwd=ROOT, timeout=300)
                 out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-                return _json_response(self, 200, {"ok": proc.returncode == 0, "output": out[-8000:], "error": "" if proc.returncode == 0 else out[-2000:]})
-            finally:
-                _end_postop()
+                ok = proc.returncode == 0
+                return {"ok": ok, "manifest": str(manifest), "phase": "done" if ok else "failed", "error": "" if ok else out[-2000:], "result": {"ok": ok, "output": out[-8000:], "error": "" if ok else out[-2000:]}}
+            try:
+                job_id = _start_postop_job("thumbs", str(manifest), run_thumbs)
+            except RuntimeError as e:
+                if str(e) == "RUNNING":
+                    return _error(self, 409, "Ja ha um job em execucao. Aguarde ou cancele antes de gerar thumbnails.")
+                return _error(self, 500, "Falha ao iniciar job de thumbnails.")
+            job = _wait_job(job_id, timeout_sec=300)
+            result = job.get("result") if isinstance(job.get("result"), dict) else None
+            if job.get("status") == "done" and isinstance(result, dict):
+                return _json_response(self, 200, result)
+            if job.get("status") == "cancelled":
+                return _error(self, 409, "Operacao cancelada.")
+            if job.get("status") == "running":
+                return _json_response(self, 202, {"job_id": job_id, "status": "running", "kind": "thumbs", "manifest": str(manifest)})
+            if isinstance(result, dict):
+                return _json_response(self, 200 if result.get("ok") else 500, result)
+            return _error(self, 500, str(job.get("error") or "Falha ao gerar thumbnails."))
 
         if path == "/api/ai-enrich":
-            if not _begin_postop():
-                return _error(self, 409, "Já há um job em execução. Aguarde ou cancele antes de enriquecer com Gemini.")
+            if _is_busy():
+                return _error(self, 409, "Ja ha um job em execucao. Aguarde ou cancele antes de enriquecer com Gemini.")
             try:
-                try:
-                    manifest = _safe_manifest_path(str((data or {}).get("manifest") or ""))
-                except ValueError as e:
-                    return _error(self, 400, str(e))
-                cmd = [sys.executable, "-m", "cortes", "enrich", "--manifest", str(manifest)]
-                only = str((data or {}).get("only") or "").strip()
-                if only:
-                    cmd += ["--only", only]
-                if bool((data or {}).get("no_copy")):
-                    cmd += ["--no-copy"]
-                if bool((data or {}).get("reuse_copy")):
-                    cmd += ["--reuse-copy"]
-                for key, flag in (("text_model", "--text-model"), ("text_fallbacks", "--text-fallbacks")):
-                    val = str((data or {}).get(key) or "").strip()
-                    if val:
-                        cmd += [flag, val]
-                try:
-                    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600, creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
-                except subprocess.TimeoutExpired:
-                    return _error(self, 500, "Timeout ao enriquecer com Gemini (60 min).")
+                manifest = _safe_manifest_path(str((data or {}).get("manifest") or ""))
+            except ValueError as e:
+                return _error(self, 400, str(e))
+            cmd = [sys.executable, "-m", "cortes", "enrich", "--manifest", str(manifest)]
+            only = str((data or {}).get("only") or "").strip()
+            if only:
+                cmd += ["--only", only]
+            if bool((data or {}).get("no_copy")):
+                cmd += ["--no-copy"]
+            if bool((data or {}).get("reuse_copy")):
+                cmd += ["--reuse-copy"]
+            for key, flag in (("text_model", "--text-model"), ("text_fallbacks", "--text-fallbacks")):
+                val = str((data or {}).get(key) or "").strip()
+                if val:
+                    cmd += [flag, val]
+            def run_enrich(progress_cb=None):
+                if progress_cb:
+                    progress_cb({"phase": "ai-enrich", "manifest": str(manifest), "current_clip": "enriquecendo com Gemini"})
+                from cortes.utils.subprocessx import run_cmd
+                proc = run_cmd(cmd, cwd=ROOT, timeout=300)
                 out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-                return _json_response(self, 200, {"ok": proc.returncode == 0, "output": out[-12000:], "error": "" if proc.returncode == 0 else out[-3000:]})
-            finally:
-                _end_postop()
+                ok = proc.returncode == 0
+                return {"ok": ok, "manifest": str(manifest), "phase": "done" if ok else "failed", "error": "" if ok else out[-3000:], "result": {"ok": ok, "output": out[-12000:], "error": "" if ok else out[-3000:]}}
+            try:
+                job_id = _start_postop_job("ai-enrich", str(manifest), run_enrich)
+            except RuntimeError as e:
+                if str(e) == "RUNNING":
+                    return _error(self, 409, "Ja ha um job em execucao. Aguarde ou cancele antes de enriquecer com Gemini.")
+                return _error(self, 500, "Falha ao iniciar job de enriquecimento.")
+            job = _wait_job(job_id, timeout_sec=300)
+            result = job.get("result") if isinstance(job.get("result"), dict) else None
+            if job.get("status") == "done" and isinstance(result, dict):
+                return _json_response(self, 200, result)
+            if job.get("status") == "cancelled":
+                return _error(self, 409, "Operacao cancelada.")
+            if job.get("status") == "running":
+                return _json_response(self, 202, {"job_id": job_id, "status": "running", "kind": "ai-enrich", "manifest": str(manifest)})
+            if isinstance(result, dict):
+                return _json_response(self, 200 if result.get("ok") else 500, result)
+            return _error(self, 500, str(job.get("error") or "Falha ao enriquecer com Gemini."))
 
         if path == "/api/youtube-copy":
-            if not _begin_postop():
-                return _error(self, 409, "Já há um job em execução. Aguarde antes de gerar copy.")
+            if _is_busy():
+                return _error(self, 409, "Ja ha um job em execucao. Aguarde antes de gerar copy.")
+            manifest_raw = str((data or {}).get("manifest") or "").strip()
+            clip_id = str((data or {}).get("clip_id") or "").strip()
+            use_gemini = bool((data or {}).get("use_gemini"))
+            force = bool((data or {}).get("force"))
+            if not manifest_raw or not clip_id:
+                return _error(self, 400, "manifest e clip_id sao obrigatorios.")
             try:
-                manifest_raw = str((data or {}).get("manifest") or "").strip()
-                clip_id = str((data or {}).get("clip_id") or "").strip()
-                use_gemini = bool((data or {}).get("use_gemini"))
-                force = bool((data or {}).get("force"))
-                if not manifest_raw or not clip_id:
-                    return _error(self, 400, "manifest e clip_id são obrigatórios.")
-                try:
-                    manifest_path = _safe_manifest_path(manifest_raw)
-                except Exception as e:
-                    return _error(self, 400, str(e))
+                manifest_path = _safe_manifest_path(manifest_raw)
+            except Exception as e:
+                return _error(self, 400, str(e))
+            def run_youtube_copy(progress_cb=None):
+                if progress_cb:
+                    progress_cb({"phase": "youtube-copy", "manifest": str(manifest_path), "current_clip": clip_id})
                 try:
                     manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
                 except Exception:
-                    return _error(self, 400, "manifest.json inválido.")
+                    return {"ok": False, "error": "manifest.json invalido.", "result": {"error": "manifest.json invalido."}}
                 clips = manifest_data.get("clips", {}) or {}
                 entry = clips.get(clip_id)
                 if not isinstance(entry, dict):
-                    return _error(self, 404, "Clip não encontrado no manifest.")
-                out = str(entry.get("output_path") or "")
-                if not out:
-                    return _error(self, 400, "Clip sem output_path no manifest.")
-                clip_dir = Path(out).resolve().parent
+                    return {"ok": False, "error": "Clip nao encontrado no manifest.", "result": {"error": "Clip nao encontrado no manifest."}}
+                outp = str(entry.get("output_path") or "")
+                if not outp:
+                    return {"ok": False, "error": "Clip sem output_path no manifest.", "result": {"error": "Clip sem output_path no manifest."}}
+                clip_dir = Path(outp).resolve().parent
                 try:
                     clip_dir.relative_to(OUTPUT_DIR.resolve())
                 except Exception:
-                    return _error(self, 400, "Caminho do clipe fora de output/.")
+                    return {"ok": False, "error": "Caminho do clipe fora de output/.", "result": {"error": "Caminho do clipe fora de output/."}}
                 meta_path = clip_dir / "metadata.json"
-                meta: dict = {}
+                meta_obj: dict = {}
                 if meta_path.exists():
                     try:
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
                     except Exception:
-                        meta = {}
-                # enrich meta with manifest/video context for better copy generation
+                        meta_obj = {}
                 video = manifest_data.get("video") if isinstance(manifest_data.get("video"), dict) else {}
-                meta.setdefault("clip_id", clip_id)
-                meta.setdefault("title", entry.get("title", ""))
-                meta.setdefault("category", entry.get("category", ""))
-                meta.setdefault("hook", entry.get("hook", ""))
-                meta.setdefault("context", entry.get("context", ""))
-                meta.setdefault("video_url", manifest_data.get("url", ""))
-                meta.setdefault("source_title", video.get("title", ""))
-                meta.setdefault("channel", video.get("channel", ""))
-                meta.setdefault("video_id", video.get("video_id", ""))
-
+                meta_obj.setdefault("clip_id", clip_id)
+                meta_obj.setdefault("title", entry.get("title", ""))
+                meta_obj.setdefault("category", entry.get("category", ""))
+                meta_obj.setdefault("hook", entry.get("hook", ""))
+                meta_obj.setdefault("context", entry.get("context", ""))
+                meta_obj.setdefault("video_url", manifest_data.get("url", ""))
+                meta_obj.setdefault("source_title", video.get("title", ""))
+                meta_obj.setdefault("channel", video.get("channel", ""))
+                meta_obj.setdefault("video_id", video.get("video_id", ""))
                 try:
                     from cortes.outputs.copy_pack import build_youtube_copy, load_youtube_copy, save_youtube_copy_to_metadata_file, improve_with_gemini, youtube_manifest_summary
-                    existing = load_youtube_copy(meta)
+                    existing = load_youtube_copy(meta_obj)
                     if existing and not force and not use_gemini:
-                        return _json_response(self, 200, {"ok": True, "clip_id": clip_id, "youtube": existing, "metadata_path": str(meta_path), "cached": True})
-
-                    youtube_copy = build_youtube_copy(meta)
+                        return {"ok": True, "manifest": str(manifest_path), "phase": "done", "result": {"ok": True, "clip_id": clip_id, "youtube": existing, "metadata_path": str(meta_path), "cached": True}}
+                    youtube_copy = build_youtube_copy(meta_obj)
                     if use_gemini:
                         base = existing if (existing and not force) else youtube_copy
-                        youtube_copy = improve_with_gemini(base, meta)
-
+                        if progress_cb:
+                            progress_cb({"phase": "youtube-copy", "manifest": str(manifest_path), "current_clip": f"{clip_id} (Gemini)"})
+                        youtube_copy = improve_with_gemini(base, meta_obj)
+                    from cortes.utils.subprocessx import is_cancelled
+                    if is_cancelled():
+                        return {"ok": False, "cancelled": True, "error": "Cancelado pelo usuario.", "manifest": str(manifest_path)}
                     meta_saved = save_youtube_copy_to_metadata_file(meta_path, youtube_copy)
                     meta_saved["youtube_status"] = "done"
                     meta_saved["youtube_error"] = ""
                     meta_saved["youtube_updated_at"] = youtube_copy.get("generated_at") or now_iso()
-                    tmp_meta = meta_path.with_suffix(".json.tmp")
-                    tmp_meta.write_text(json.dumps(meta_saved, ensure_ascii=False, indent=2), encoding="utf-8")
-                    tmp_meta.replace(meta_path)
-                    # persist summary into manifest too
+                    _atomic_write_json_file(meta_path, meta_saved)
                     entry["youtube"] = youtube_manifest_summary(youtube_copy)
                     entry["youtube_status"] = "done"
                     entry["youtube_error"] = ""
                     clips[clip_id] = entry
                     manifest_data["clips"] = clips
                     manifest_data["updated_at"] = now_iso()
-                    tmp = manifest_path.with_suffix(".json.tmp")
-                    tmp.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
-                    tmp.replace(manifest_path)
-
-                    return _json_response(self, 200, {"ok": True, "clip_id": clip_id, "youtube": youtube_copy, "metadata_path": str(meta_path), "cached": False})
+                    _atomic_write_json_file(manifest_path, manifest_data)
+                    return {"ok": True, "manifest": str(manifest_path), "phase": "done", "result": {"ok": True, "clip_id": clip_id, "youtube": youtube_copy, "metadata_path": str(meta_path), "cached": False}}
                 except Exception as e:
-                    return _error(self, 500, str(e))
-            finally:
-                _end_postop()
+                    return {"ok": False, "error": str(e), "phase": "failed", "result": {"error": str(e)}}
+            try:
+                job_id = _start_postop_job("youtube-copy", str(manifest_path), run_youtube_copy)
+            except RuntimeError as e:
+                if str(e) == "RUNNING":
+                    return _error(self, 409, "Ja ha um job em execucao. Aguarde antes de gerar copy.")
+                return _error(self, 500, "Falha ao iniciar job de copy.")
+            job = _wait_job(job_id, timeout_sec=300)
+            result = job.get("result") if isinstance(job.get("result"), dict) else None
+            if job.get("status") == "done" and isinstance(result, dict):
+                return _json_response(self, 200, result)
+            if job.get("status") == "cancelled":
+                return _error(self, 409, "Operacao cancelada.")
+            if job.get("status") == "running":
+                return _json_response(self, 202, {"job_id": job_id, "status": "running", "kind": "youtube-copy", "manifest": str(manifest_path)})
+            if isinstance(result, dict) and result.get("error") and not result.get("ok"):
+                err = str(result.get("error"))
+                if "nao encontrado" in err.lower():
+                    return _error(self, 404, err)
+                return _error(self, 500, err)
+            err = str(job.get("error") or "Falha ao gerar copy.")
+            return _error(self, 500, err)
 
         if path == "/api/cancel":
-            from cortes.utils.subprocessx import terminate_current_process
+            from cortes.utils.subprocessx import terminate_current_process, request_cancel
+            request_cancel()
             killed = terminate_current_process()
             with _job_lock:
                 running = [j for j in _jobs.values() if j.get("status") == "running"]
                 for j in running:
                     j["status"] = "cancelled"
-                    j["error"] = "Cancelado pelo usuário."
-                if not running:
-                    return _json_response(self, 200, {"ok": True, "message": "Nenhum job em execução.", "killed_process": killed})
-            return _json_response(self, 200, {"ok": True, "message": "Job cancelado. Você já pode iniciar outro.", "killed_process": killed})
+                    j["error"] = "Cancelado pelo usuario."
+                    j["phase"] = "cancelled"
+                    j["eta_sec"] = 0.0
+            _persist_jobs_state()
+            if not running:
+                return _json_response(self, 200, {"ok": True, "message": "Nenhum job em execucao.", "killed_process": killed})
+            return _json_response(self, 200, {"ok": True, "message": "Job cancelado. Voce ja pode iniciar outro.", "killed_process": killed})
 
         if path == "/api/open-path":
             raw = str((data or {}).get("path") or "").strip()

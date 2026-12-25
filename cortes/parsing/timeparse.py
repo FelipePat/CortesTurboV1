@@ -7,8 +7,11 @@ from dataclasses import dataclass
 _TIME_PART = r"(?:(?P<h>\d{1,2}):)?(?P<m>\d{1,2}):(?P<s>\d{2})(?:[.,](?P<ms>\d{1,3}))?"
 _TIME_PART_UNNAMED = r"(?:(?:\d{1,2}):)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?"
 TIME_RE = re.compile(_TIME_PART)
+# Separadores: travessões podem vir colados (10:00-11:00); palavras (até/ate/to/a)
+# exigem espaço dos dois lados para não casar "01:00a02:00" nem "10:00até11:00".
+_RANGE_SEP = r"(?:\s*[-–—]\s*|\s+(?:até|ate|to|a)\s+)"
 RANGE_RE = re.compile(
-    rf"(?P<start>{_TIME_PART_UNNAMED})\s*(?:-|–|—|até|ate|to|a)\s*(?P<end>{_TIME_PART_UNNAMED})",
+    rf"(?P<start>{_TIME_PART_UNNAMED}){_RANGE_SEP}(?P<end>{_TIME_PART_UNNAMED})",
     re.IGNORECASE,
 )
 
@@ -41,8 +44,11 @@ def find_first_range(text: str) -> TimeRange | None:
     m = RANGE_RE.search(text or "")
     if not m:
         return None
-    start = parse_timestamp(m.group("start"))
-    end = parse_timestamp(m.group("end"))
+    try:
+        start = parse_timestamp(m.group("start"))
+        end = parse_timestamp(m.group("end"))
+    except ValueError:
+        return None
     return TimeRange(start_sec=start, end_sec=end, raw=m.group(0))
 
 

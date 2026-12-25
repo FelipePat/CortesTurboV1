@@ -5,14 +5,14 @@ from dataclasses import dataclass
 
 from ..models import Category, Clip
 from .normalize import clean_line, normalize_text, strip_markdown
-from .timeparse import find_all_ranges, find_first_range, format_ts
+from .timeparse import RANGE_RE, find_all_ranges, find_first_range, format_ts
 
 
 LONG_HINTS = re.compile(r"\b(cortes?\s+longos?|longos?|horizontal|16\s*:\s*9|long\s*form)\b", re.IGNORECASE)
 SHORT_HINTS = re.compile(r"\b(shorts?|curtos?|vertical|9\s*:\s*16|reels?|tiktok)\b", re.IGNORECASE)
 TITLE_HINT = re.compile(r"^(t[íi]tulo|title|nome)\s*[:\-]\s*(.+)$", re.IGNORECASE)
 HOOK_HINT = re.compile(r"^(gancho|hook)\s*[:\-]\s*(.+)$", re.IGNORECASE)
-CONTEXT_HINT = re.compile(r"^(contexto|descri[çc][ãa]o|description|resumo|por\s*qu[eê]|motivo|why)\s*[:\-]\s*(.+)$", re.IGNORECASE)
+CONTEXT_HINT = re.compile(r"^(contexto|context|descri[çc][ãa]o|description|resumo|por\s*qu[eê]|motivo|why)\s*[:\-]\s*(.+)$", re.IGNORECASE)
 TIME_LABEL_RE = re.compile(r"^(tempo|minutagem|trecho|timestamp|intervalo)\s*[:\-]\s*(.+)$", re.IGNORECASE)
 
 
@@ -146,7 +146,7 @@ def _parse_table(lines: list[str], start_idx: int, current: Category) -> tuple[l
 
     idx_title = col_idx("título", "titulo", "title", "nome", "gancho")
     idx_hook = col_idx("hook", "gancho")
-    idx_ctx = col_idx("contexto", "descrição", "descricao", "description", "resumo", "por que", "porque", "motivo")
+    idx_ctx = col_idx("contexto", "context", "descrição", "descricao", "description", "resumo", "por que", "porque", "motivo")
     idx_time = col_idx("tempo", "trecho", "intervalo", "minutagem", "timestamp")
     idx_start = col_idx("início", "inicio", "start")
     idx_end = col_idx("fim", "end")
@@ -225,6 +225,13 @@ def parse_gemini_text(text: str) -> ParseReport:
         current_category = _detect_category(stripped, current_category)
         rng = find_first_range(stripped)
         if not rng:
+            bad = RANGE_RE.search(stripped)
+            if bad:
+                errors.append({
+                    "reason": "intervalo inválido (timestamp fora do formato 00:00)",
+                    "line": stripped,
+                    "range": bad.group(0),
+                })
             i += 1
             continue
 

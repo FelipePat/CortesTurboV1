@@ -1019,3 +1019,130 @@ def test_gemini_retry_backoff_respects_retry_after(monkeypatch):
     assert data["candidates"][0]["content"]["parts"][0]["text"] == '{"ok":true}'
     assert calls["n"] == 2
     assert sleeps == [1.0]
+
+
+def _make_manifest(data_dir: Path) -> Path:
+    out = data_dir / "output" / "vid" / "shorts" / "S001_demo"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "S001_demo.mp4").write_bytes(b"fake")
+    meta = out / "metadata.json"
+    meta.write_text(json.dumps({"clip_id": "S001", "title": "Demo", "category": "short", "hook": "h", "context": "c"}, ensure_ascii=False), encoding="utf-8")
+    manifest = data_dir / "output" / "vid" / "manifest.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(json.dumps({
+        "url": "https://example.com/v",
+        "video": {"title": "Video", "channel": "Canal", "video_id": "abc"},
+        "clips": {"S001": {"id": "S001", "category": "short", "title": "Demo", "hook": "h", "context": "c", "output_path": str(out / "S001_demo.mp4"), "status": "done"}},
+    }, ensure_ascii=False), encoding="utf-8")
+    return manifest
+
+
+def test_postop_routes_return_409_when_render_job_running(live_server):
+    base, *_ = live_server
+    with server._job_lock:
+        server._jobs["run123"] = {"job_id": "run123", "kind": "render", "status": "running", "started_at": server.now_iso(), "manifest": "", "layout": ""}
+    try:
+        manifest = str(_make_manifest(Path(base) and __import__('pathlib').Path(server.DATA_DIR)))
+        for path, payload in [
+            ("/api/thumbs", {"manifest": manifest}),
+            ("/api/ai-enrich", {"manifest": manifest}),
+            ("/api/youtube-copy", {"manifest": manifest, "clip_id": "S001"}),
+        ]:
+            status, _, body = _post(base, path, payload=payload)
+            assert status == 409, (path, body)
+            assert "job" in str(body.get("error", "")).lower() or "execucao" in str(body.get("error", "")).lower() or "execu" in str(body.get("error", "")).lower()
+    finally:
+        with server._job_lock:
+            server._jobs.pop("run123", None)
+
+
+def test_postop_job_visible_in_active_and_completes(live_server, monkeypatch):
+    base, _, _, data_dir = live_server
+    manifest = _make_manifest(data_dir)
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_run_cmd(cmd, cwd=None, timeout=None):
+        started.set()
+        release.wait(timeout=5)
+        class R:
+            returncode = 0
+            stdout = "ok"
+            stderr = ""
+        return R()
+
+    import cortes.utils.subprocessx as subprocessx
+    monkeypatch.setattr(subprocessx, "run_cmd", fake_run_cmd)
+
+    results = {}
+    def call():
+        status, _, body = _post(base, "/api/thumbs", payload={"manifest": str(manifest)})
+        results["resp"] = (status, body)
+
+    t = threading.Thread(target=call, daemon=True)
+    t.start()
+    assert started.wait(timeout=3)
+
+    status, _, body = _request(base, "/api/jobs/active")
+    assert status == 200
+    assert body["busy"] is True
+    assert body["job"]["kind"] == "thumbs"
+    assert body["job"]["status"] == "running"
+    assert body["job"]["manifest"] == str(manifest)
+
+    # enquanto roda, outro postop deve receber 409
+    status2, _, body2 = _post(base, "/api/ai-enrich", payload={"manifest": str(manifest)})
+    assert status2 == 409
+
+    release.set()
+    t.join(timeout=5)
+    status3, body3 = results["resp"]
+    assert status3 == 200
+    assert body3.get("ok") is True
+
+
+def test_youtube_copy_postop_visible_and_manifest_integrity(live_server, monkeypatch):
+    base, _, _, data_dir = live_server
+    manifest = _make_manifest(data_dir)
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake_build_youtube_copy(meta):
+        started.set()
+        release.wait(timeout=5)
+        return {"title": "Titulo", "description": "Desc", "generated_at": "2026-01-01T00:00:00Z", "source": "local"}
+
+    import cortes.outputs.copy_pack as copy_pack
+    monkeypatch.setattr(copy_pack, "build_youtube_copy", fake_build_youtube_copy)
+    # avoid depending on real implementation details beyond what route uses
+    monkeypatch.setattr(copy_pack, "load_youtube_copy", lambda meta: None)
+    monkeypatch.setattr(copy_pack, "save_youtube_copy_to_metadata_file", lambda p, y: {"clip_id": "S001", "youtube": y})
+    monkeypatch.setattr(copy_pack, "youtube_manifest_summary", lambda y: {"title": y.get("title", "")})
+
+    results = {}
+    def call():
+        status, _, body = _post(base, "/api/youtube-copy", payload={"manifest": str(manifest), "clip_id": "S001"})
+        results["resp"] = (status, body)
+
+    t = threading.Thread(target=call, daemon=True)
+    t.start()
+    assert started.wait(timeout=3)
+
+    status, _, body = _request(base, "/api/jobs/active")
+    assert status == 200
+    assert body["busy"] is True
+    assert body["job"]["kind"] == "youtube-copy"
+    assert body["job"]["status"] == "running"
+
+    release.set()
+    t.join(timeout=5)
+    status3, body3 = results["resp"]
+    assert status3 == 200
+    assert body3.get("ok") is True
+    assert body3.get("youtube", {}).get("title") == "Titulo"
+
+    # manifest deve continuar JSON valido e conter o resumo
+    saved = json.loads(manifest.read_text(encoding="utf-8"))
+    assert saved["clips"]["S001"]["youtube"]["title"] == "Titulo"

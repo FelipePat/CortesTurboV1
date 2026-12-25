@@ -18,9 +18,9 @@ def normalize_text(text: str) -> str:
 
 def clean_line(line: str) -> str:
     line = line.strip()
-    # remove markdown bullets / numbering prefix for field detection (keep original elsewhere when needed)
-    line = re.sub(r"^\s*[-*•]+\s*", "", line)
-    line = re.sub(r"^\s*\d+[.)]\s*", "", line)
+    # remove markdown bullets / numbering prefix for field detection (keep original elsewhere when needed).
+    # O bullet exige espaço depois, para não comer markdown bold/itálico (**, __) no início da linha.
+    line = re.sub(r"^\s*(?:[-*•+]\s+|\d+[.)]\s+)", "", line)
     line = line.strip()
     return line
 

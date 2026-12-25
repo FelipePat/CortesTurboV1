@@ -53,6 +53,33 @@ def _common_video_args(config: RenderConfig) -> list[str]:
     return args
 
 
+def build_subtitles_filter(ass_path: Path) -> str:
+    """Filtro FFmpeg (trecho ``-vf``) que queima o arquivo ASS informado."""
+    return f"subtitles='{ffmpeg_escape_filter_path(ass_path)}'"
+
+
+def build_subtitle_burn_command(source: Path, output: Path, ass_path: Path, config: RenderConfig) -> RenderCommand:
+    """Segundo passe (fallback): re-codifica o vídeo queimando o ASS e copia o áudio."""
+    cmd: list[str] = [
+        ffmpeg_exe(),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(source),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        build_subtitles_filter(ass_path),
+    ]
+    cmd += _common_video_args(config)
+    cmd += ["-c:a", "copy", "-movflags", "+faststart", str(output)]
+    return RenderCommand(cmd=cmd, output_path=output, mode="subtitle-burn")
+
+
 def build_cut_command(
     source: Path,
     output: Path,
@@ -102,8 +129,7 @@ def build_cut_command(
     else:
         vf = "format=yuv420p"
     if subtitles_ass_path and kind == "short":
-        ass = ffmpeg_escape_filter_path(subtitles_ass_path)
-        vf = f"{vf},subtitles='{ass}'"
+        vf = f"{vf},{build_subtitles_filter(subtitles_ass_path)}"
 
     filter_parts: list[str] = [f"[0:v]{vf}[vout]"]
     if has_bgm:
