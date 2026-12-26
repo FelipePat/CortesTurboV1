@@ -134,8 +134,15 @@ def _ensure_source(job: VideoJob, layout: VideoLayout, logger) -> tuple[Path, di
 
     logger.info("Baixando fonte via yt-dlp: %s", job.url)
     dl = download_source(job.url, layout.source_dir)
+    if dl.warnings:
+        for w in dl.warnings:
+            logger.warning("%s", w)
     if not dl.ok or not dl.source_path:
-        raise JobError(f"Falha no download: {dl.error}")
+        err = (dl.error or "yt-dlp falhou").strip()
+        logger.error("Download falhou: %s", err)
+        if err.lower().startswith("falha no download"):
+            raise JobError(err)
+        raise JobError(f"Falha no download: {err}")
     logger.info("Fonte baixada: %s", dl.source_path)
     return dl.source_path, dl.info or {}
 

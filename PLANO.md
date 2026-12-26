@@ -1,13 +1,13 @@
-# Plano — CortesTURBO
+﻿# Plano — CortesTURBO
 
 - **Status:** ativo
 - **Prioridade:** alta
 - **Template:** — (migrado do repositório GitHub `FelipePat/CortesTURBO`; base do workspace `Modelos/base`)
 - **Criado em:** 2026-12-24
-- **Atualizado em:** 2026-12-24
+- **Atualizado em:** 2026-12-26
 - **Versão de partida:** v0.6.5 (branch local `sync/v0.6.5`, commit base `117c927` + docs do laudo/revisão)
 - **Versão alvo:** v1.0.0
-- **Próximo passo:** Fase 0/1 (em andamento) — T01–T09/T11–T19 implementados localmente (194 passed; T01/T02 no commit `b22794e`, demais pendentes de commit/revisão). T20 e T21 implementados localmente (Fase 1). Próximo: T10 (depende de D1) e validar T09/CA21 no fechamento da Fase 0; depois seguir Fase 1 (T22+). Decisões D1–D5 já tomadas (D1 aguarda ação de publicação no momento certo).
+- **Próximo passo:** Fase 0/1 (em andamento) — T01–T09/T11–T19 implementados localmente (194 passed; T01/T02 no commit `b22794e`, demais pendentes de commit/revisão). T20 e T21 implementados localmente (Fase 1). Ajuste p?s-teste real (2026-12-26): yt-dlp com auto-detec??o de runtime JS (`--js-runtimes node/deno/bun`), `python -m cortes check` reporta `js-runtime` e erro de download resumido com detalhe t?cnico preservado; `python -m pytest -q` => 201 passed. Próximo: T10 (depende de D1) e validar T09/CA21 no fechamento da Fase 0; depois seguir Fase 1 (T22+). Decisões D1–D5 já tomadas (D1 aguarda ação de publicação no momento certo).
 
 ## Objetivo
 
@@ -210,6 +210,8 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 
 - **2026-12-25 - T21 (Dev, Fase 1):** Testes de parsing em `tests/test_parsing.py` (68 casos): `timeparse` (formatos `MM:SS`/`HH:MM:SS`/ms com vírgula, rejeição de inválidos, `format_ts` e round-trip, separadores `-`/en dash/em dash/`a`/`até`/`ate`/`to`, `find_all_ranges` pulando inválidos), `normalize` (`normalize_text`, `clean_line`, `strip_markdown`) e `gemini_parser` (blocos rotulados, título acima de linha em branco, título em negrito/rótulos em inglês, linha com `|`, tabela markdown com `Tempo` e com `Início`/`Fim`, tabela sem coluna de tempo, inferência de categoria por duração com aviso, IDs sequenciais por categoria, ms, fallback `Clip MM:SS`, intervalo inválido, timestamp inválido, deduplicação, texto sem intervalos). Correções de bug reveladas pelos testes (P3-3): `timeparse.RANGE_RE` usava `\s*` em volta de separadores em palavra e casava `01:00a02:00`/`10:00até11:00` (falso positivo) — agora `a`/`até`/`ate`/`to` exigem espaço dos dois lados e travessões continuam aceitando colados; `find_first_range` não lança mais `ValueError` com timestamp inválido (ex.: `00:99 - 01:30`) e `parse_gemini_text` registra o erro sem quebrar; `clean_line` não come mais `**` de negrito no início da linha (bullet exige espaço); `CONTEXT_HINT`/tabela aceitam rótulo `Context`. Evidência: `python -m pytest -q tests/test_parsing.py` => 68 passed; `python -m pytest -q` => 194 passed.
 
+
+- **2026-12-26 - Ajuste p?s-teste real (download YouTube):** `cortes/download/ytdlp.py` passou a detectar runtime JS (`node/deno/bun`, prefer?ncia nessa ordem) e incluir `--js-runtimes <runtime>` nos comandos do yt-dlp (`get_video_info`/download). Sem runtime, o download segue sem quebrar e o erro fica resumido (causa prov?vel: runtime JS ausente / HTTP 403 etc.) com `Detalhe t?cnico:` preservando a sa?da bruta. `python -m cortes check` agora reporta `js-runtime` em depend?ncias opcionais. Testes offline: `tests/test_ytdlp_runtime.py` (mocks). Evid?ncia: `python -m pytest -q` => 201 passed.
 ## Decisões pendentes
 
 | ID | Decisão | O que bloqueia | Opções / recomendação |

@@ -7,7 +7,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from .engines import ffmpeg_exe, ffprobe_exe, yt_dlp_base_cmd, yt_dlp_exe
+from .engines import detect_js_runtime, ffmpeg_exe, ffprobe_exe, yt_dlp_base_cmd, yt_dlp_exe
 from .subprocessx import run_cmd
 
 
@@ -157,6 +157,29 @@ def check_mediapipe() -> DepStatus:
         )
 
 
+def check_js_runtime() -> DepStatus:
+    name = detect_js_runtime()
+    if name:
+        resolved = shutil.which(name) or name
+        version = ""
+        try:
+            res = run_cmd([resolved, "--version"], timeout=15)
+            version = _version_line(res.stdout or res.stderr)
+        except Exception:
+            version = ""
+        detail = f"{name} detectado para YouTube/yt-dlp"
+        if version:
+            detail = f"{detail} ({version})"
+        return DepStatus(name="js-runtime", path=resolved, version=detail, ok=True)
+    return DepStatus(
+        name="js-runtime",
+        path=None,
+        version="",
+        ok=False,
+        error="nenhum runtime JS (node/deno/bun) detectado; necessário para alguns downloads do YouTube via yt-dlp",
+    )
+
+
 def check_all() -> list[DepStatus]:
     return [
         check_binary("ffmpeg", ["-version"]),
@@ -167,6 +190,7 @@ def check_all() -> list[DepStatus]:
 
 def check_optional() -> list[DepStatus]:
     return [
+        check_js_runtime(),
         check_faster_whisper(),
         check_opencv(),
         check_mediapipe(),

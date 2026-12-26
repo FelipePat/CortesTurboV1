@@ -75,6 +75,17 @@ def yt_dlp_exe() -> Path | None:
     return _env_or_managed("CORTES_YTDLP", "yt-dlp")
 
 
+def detect_js_runtime() -> str | None:
+    """Detecta runtime JS suportado pelo yt-dlp para YouTube (preferência: node, deno, bun)."""
+    for name in ("node", "deno", "bun"):
+        try:
+            if shutil.which(name):
+                return name
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
 def yt_dlp_base_cmd() -> list[str]:
     """Comando para invocar yt-dlp: gerenciado > PATH > modulo Python."""
     managed = yt_dlp_exe()
