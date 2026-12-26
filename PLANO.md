@@ -212,6 +212,13 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 
 
 - **2026-12-26 - Ajuste p?s-teste real (download YouTube):** `cortes/download/ytdlp.py` passou a detectar runtime JS (`node/deno/bun`, prefer?ncia nessa ordem) e incluir `--js-runtimes <runtime>` nos comandos do yt-dlp (`get_video_info`/download). Sem runtime, o download segue sem quebrar e o erro fica resumido (causa prov?vel: runtime JS ausente / HTTP 403 etc.) com `Detalhe t?cnico:` preservando a sa?da bruta. `python -m cortes check` agora reporta `js-runtime` em depend?ncias opcionais. Testes offline: `tests/test_ytdlp_runtime.py` (mocks). Evid?ncia: `python -m pytest -q` => 201 passed.
+## Melhorias observadas (teste real 2026-12-26)
+
+- **Download YouTube (corrigido em `5d3dfd4`):** falha real por ausência de runtime JS no yt-dlp (`--js-runtimes` não era passado; node v24 presente). Fix validado em teste real: download completou e render 15/15 concluiu (0 falhas).
+- **Progresso congelado no download:** durante a fase de download, `/api/jobs/active` manteve `elapsed_sec` congelado (fase `downloading`) até avançar; melhorar atualização de progresso/tempo durante download.
+- **Encoding PT-BR em logs/nomes/slugs:** acentos corrompidos em logs e nomes de pastas/arquivos (`V��deo`, `pol-tica`, `cidad-os`) — reforça CA26/T43.
+- **Botões "Abrir pasta" e "Apagar" (relatado pelo dono, 2026-12-26):** no teste real, não funcionaram após o job concluir. Verificação Dril: o servidor local (PID 12360, porta 8011) não estava mais em execução quando checado (conexão recusada em /health; sem processo python). Causa provável: servidor foi encerrado/caiu após o término do job. Ações: investigar por que o servidor encerrou; garantir mensagem clara na UI quando backend estiver fora; validar `open-path`/`delete-clip` com servidor ativo; revisar formato do comando Windows `explorer /select,` (`server.py`) e cobertura de teste; considerar atalho local (copiar caminho já existe) como fallback.
+
 ## Decisões pendentes
 
 | ID | Decisão | O que bloqueia | Opções / recomendação |
