@@ -221,6 +221,8 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 
 - **Sessões/janelas sem reiniciar Python (ideia do dono, 2026-12-26):** dono quer processar vários vídeos em sequência (um por vez; 2 simultâneos deixariam o PC lento) para agendar no YouTube, depois apagar. Desejo: abrir "nova janela/sessão" para editar outro vídeo sem reiniciar o servidor; ao fechar a janela/sessão, excluir os arquivos criados nela (após upload já feito). Direção proposta: 1 servidor rodando + múltiplas sessões na UI (abas/janelas lógicas), fila sequencial (1 job por vez), botão explícito "Nova sessão" e "Encerrar e apagar sessão" (confirmação forte), limpeza automática opcional de temporários/source ao finalizar job; evitar depender de fechar aba do navegador para deletar (evento não confiável). Escopo pós-V1.0 (não entra no CA atual).
 
+- **BUG real (MAX_PATH/slug longo, 2026-12-26):** no teste real (job 14 clipes), L001 e L002 falharam com "ffmpeg finalizou mas o arquivo de saída não foi criado corretamente". Causa confirmada: caminho do `.tmp.mp4` passou de 260 chars (ex.: 266/278) e `os.stat()/Path.exists()` no Windows falham (WinError 3), enquanto o ffmpeg gerou o arquivo com sucesso. `file_size()` engole OSError e retorna 0, mascarando a causa. Ação: suportar caminhos longos no Windows (`\\?\` prefix ou APIs compatíveis) e/ou encurtar estrutura/slug (não repetir slug na pasta e no nome; limitar tamanho); revisar `file_size/exists` e cobertura de teste. Arquivos L001/L002 foram recuperados manualmente (rename tmp->mp4 via `\\?\`).
+
 ## Decisões pendentes
 
 | ID | Decisão | O que bloqueia | Opções / recomendação |
