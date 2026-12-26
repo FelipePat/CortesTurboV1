@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import re
 import time
@@ -20,7 +20,7 @@ from ..parsing.gemini_parser import parse_gemini_text
 from ..parsing.timeparse import format_ts
 from ..utils.deps import check_all, missing_required
 from ..utils.engines import ffmpeg_exe, ffprobe_exe
-from ..utils.fs import ensure_dir, file_size, has_disk_space, read_text, slugify, write_json_atomic, write_text_atomic
+from ..utils.fs import ensure_dir, file_size, has_disk_space, path_copy2, path_exists, path_replace, path_unlink, read_text, slugify, write_json_atomic, write_text_atomic
 from ..utils.log import get_logger, setup_logging
 from ..utils.subprocessx import is_cancelled, run_cmd
 from .checkpoint import init_manifest, load_manifest
@@ -35,7 +35,7 @@ def _load_gemini_text(job: VideoJob) -> str:
         return job.gemini_text
     if job.gemini_path:
         return read_text(Path(job.gemini_path))
-    raise JobError("Forneça --gemini <arquivo.txt> com a resposta do Gemini.")
+    raise JobError("ForneÃ§a --gemini <arquivo.txt> com a resposta do Gemini.")
 
 
 def _select_clips(clips: list[Clip], only: str) -> list[Clip]:
@@ -56,26 +56,26 @@ def _export_publish_files(*, layout: VideoLayout, clip: Clip, clip_index: int, o
     import shutil
     pub_dir = _publish_dir(layout, clip.category)
     kind = "LONG" if clip.category == "long" else "SHORT"
-    base = f"{clip_index:03d}_{kind}_{slugify(clip.title, max_len=70)}"
+    base = f"{clip_index:03d}_{kind}_{slugify(clip.title, max_len=50)}"
     published: dict[str, str] = {}
 
     pub_mp4 = pub_dir / f"{base}.mp4"
-    shutil.copy2(out_file, pub_mp4)
+    path_copy2(out_file, pub_mp4)
     published["video"] = str(pub_mp4)
 
     # copy thumbnail assets if present
     for name, ext in [("thumb_base.png", ".thumb.png"), ("thumb_prompt.txt", ".thumb_prompt.txt")]:
         src = clip_dir / name
-        if src.exists():
+        if path_exists(src):
             dst = pub_dir / f"{base}{ext}"
-            shutil.copy2(src, dst)
+            path_copy2(src, dst)
             published[name] = str(dst)
 
     # also copy metadata for convenience
     meta_src = clip_dir / "metadata.json"
-    if meta_src.exists():
+    if path_exists(meta_src):
         dst = pub_dir / f"{base}.metadata.json"
-        shutil.copy2(meta_src, dst)
+        path_copy2(meta_src, dst)
         published["metadata"] = str(dst)
     return published
 
@@ -83,15 +83,15 @@ def _export_publish_files(*, layout: VideoLayout, clip: Clip, clip_index: int, o
 def _validate_clip_bounds(clip: Clip, duration_sec: float, warnings: list[str]) -> Clip:
     if duration_sec > 0 and clip.start_sec >= duration_sec:
         clip.status = "skipped"
-        clip.error = f"início ({format_ts(clip.start_sec)}) está fora da duração do vídeo ({format_ts(duration_sec)})"
+        clip.error = f"inÃ­cio ({format_ts(clip.start_sec)}) estÃ¡ fora da duraÃ§Ã£o do vÃ­deo ({format_ts(duration_sec)})"
         return clip
     if duration_sec > 0 and clip.end_sec > duration_sec:
         old = clip.end_sec
         clip.end_sec = duration_sec
-        warnings.append(f"{clip.id}: fim {format_ts(old)} excede duração do vídeo; ajustado para {format_ts(clip.end_sec)}")
+        warnings.append(f"{clip.id}: fim {format_ts(old)} excede duraÃ§Ã£o do vÃ­deo; ajustado para {format_ts(clip.end_sec)}")
     if clip.end_sec <= clip.start_sec:
         clip.status = "skipped"
-        clip.error = "intervalo inválido após ajuste de duração"
+        clip.error = "intervalo invÃ¡lido apÃ³s ajuste de duraÃ§Ã£o"
         return clip
 
     dur = clip.duration_sec
@@ -111,8 +111,8 @@ def _validate_clip_bounds(clip: Clip, duration_sec: float, warnings: list[str]) 
 def _ensure_source(job: VideoJob, layout: VideoLayout, logger) -> tuple[Path, dict[str, Any]]:
     if job.source_file:
         src = Path(job.source_file).expanduser().resolve()
-        if not src.exists():
-            raise JobError(f"Arquivo de fonte local não encontrado: {src}")
+        if not path_exists(src):
+            raise JobError(f"Arquivo de fonte local nÃ£o encontrado: {src}")
         logger.info("Usando fonte local: %s", src)
         return src, {}
 
@@ -129,7 +129,7 @@ def _ensure_source(job: VideoJob, layout: VideoLayout, logger) -> tuple[Path, di
                 info = json.loads(info_json[0].read_text(encoding="utf-8"))
             except Exception:
                 info = {}
-        logger.info("Fonte já existente, reutilizando: %s", src)
+        logger.info("Fonte jÃ¡ existente, reutilizando: %s", src)
         return src, info
 
     logger.info("Baixando fonte via yt-dlp: %s", job.url)
@@ -170,16 +170,16 @@ def _video_id_from_url(url: str) -> str:
 def _resolve_video_meta(job: VideoJob, logger, *, timeout: int = 180, optional: bool = False) -> tuple[dict[str, Any], str | None]:
     if not job.url:
         return {"video_id": "video_local", "title": "video_local", "channel": "", "duration_sec": 0.0, "webpage_url": ""}, None
-    logger.info("Consultando metadados do vídeo...")
+    logger.info("Consultando metadados do vÃ­deo...")
     info, res = get_video_info(job.url, timeout=timeout)
     if not res.ok or not info:
         msg = (res.output or "").strip()
         if optional:
-            warning = f"Metadados do YouTube indisponíveis (seguindo sem bloquear): {msg[:300]}"
+            warning = f"Metadados do YouTube indisponÃ­veis (seguindo sem bloquear): {msg[:300]}"
             logger.warning("%s", warning)
         else:
             warning = None
-            logger.warning("Não foi possível obter metadados via yt-dlp (%s). Seguindo com dados mínimos.", msg[:300])
+            logger.warning("NÃ£o foi possÃ­vel obter metadados via yt-dlp (%s). Seguindo com dados mÃ­nimos.", msg[:300])
         vid = _video_id_from_url(job.url)
         return {"video_id": vid, "title": vid, "channel": "", "duration_sec": 0.0, "webpage_url": job.url}, warning
     return _video_meta_from_info(info, job.url), None
@@ -233,7 +233,7 @@ def run_job(
         missing_effective = [s for s in missing if not (job.source_file and s.name == "yt-dlp")]
         if missing_effective:
             msgs = [f"- {s.name}: {s.error}" for s in missing_effective]
-            raise JobError("Dependências ausentes:\n" + "\n".join(msgs))
+            raise JobError("DependÃªncias ausentes:\n" + "\n".join(msgs))
     else:
         # in dry-run, allow missing yt-dlp only when local source is used and we won't download; ffprobe useful but not mandatory
         pass
@@ -253,7 +253,7 @@ def run_job(
             vid = _video_id_from_url(job.url)
             meta = {"video_id": vid, "title": vid, "channel": "", "duration_sec": 0.0, "webpage_url": job.url}
             if dry_run:
-                meta_warning = "Metadados do YouTube indisponíveis (seguindo sem bloquear). URL será usada sem metadados."
+                meta_warning = "Metadados do YouTube indisponÃ­veis (seguindo sem bloquear). URL serÃ¡ usada sem metadados."
     else:
         meta = {"video_id": "video_local", "title": Path(job.source_file or "video_local").stem, "channel": "", "duration_sec": 0.0, "webpage_url": ""}
 
@@ -261,7 +261,7 @@ def run_job(
     layout = VideoLayout(root).ensure()
     logger = setup_logging(layout.logs_dir / f"run_{time.strftime('%Y%m%dT%H%M%S')}.log", verbose=verbose)
 
-    logger.info("Vídeo: %s (%s)", meta.get("title"), meta.get("video_id"))
+    logger.info("VÃ­deo: %s (%s)", meta.get("title"), meta.get("video_id"))
     logger.info("Clipes parseados: %d | Erros de parse: %d | Avisos: %d", len(report.clips), len(report.errors), len(report.warnings))
     for w in report.warnings:
         logger.warning("Parse: %s", w)
@@ -309,7 +309,7 @@ def run_job(
 
     if not dry_run:
         if not has_disk_space(layout.root):
-            logger.warning("Pouco espaço livre em disco no destino: %s", layout.root)
+            logger.warning("Pouco espaÃ§o livre em disco no destino: %s", layout.root)
         _emit_progress(phase='downloading', current_clip='')
         source_path, _source_info = _ensure_source(job, layout, logger)
         _emit_progress(phase='preparing')
@@ -403,14 +403,14 @@ def run_job(
         prev = manifest.data.get("clips", {}).get(clip.id, {})
         prev_status = prev.get("status")
         prev_output = Path(prev.get("output_path", "")) if prev.get("output_path") else None
-        if not force and prev_status == "done" and prev_output and prev_output.exists() and file_size(prev_output) > 0:
+        if not force and prev_status == "done" and prev_output and path_exists(prev_output) and file_size(prev_output) > 0:
             clip.status = "done"
             clip.output_path = str(prev_output)
             # Backfill thumbnail if missing
             thumb_info = prev.get("thumbnail") if isinstance(prev.get("thumbnail"), dict) else {}
             thumb_path = Path(str(thumb_info.get("thumb_path") or ""))
             prompt_path = Path(str(thumb_info.get("prompt_path") or ""))
-            needs_thumb = bool(config.thumbnails_enabled) and (not thumb_path.exists() or not prompt_path.exists())
+            needs_thumb = bool(config.thumbnails_enabled) and (not path_exists(thumb_path) or not path_exists(prompt_path))
             if needs_thumb:
                 logger.info("Gerando thumbnail pendente para %s", clip.id)
                 try:
@@ -426,7 +426,7 @@ def run_job(
                     if thumb_res.ok:
                         # refresh metadata.json with thumbnail block
                         meta_path = clip_dir / "metadata.json"
-                        if meta_path.exists():
+                        if path_exists(meta_path):
                             try:
                                 import json as _json
                                 meta_out = _json.loads(meta_path.read_text(encoding="utf-8"))
@@ -446,7 +446,7 @@ def run_job(
                 except Exception as e:  # noqa: BLE001
                     logger.warning("Erro ao gerar thumbnail de %s: %s", clip.id, e)
             else:
-                logger.info("Pulando %s (já concluído): %s", clip.id, prev_output)
+                logger.info("Pulando %s (jÃ¡ concluÃ­do): %s", clip.id, prev_output)
             summary_rows.append({"clip_id": clip.id, "category": clip.category, "status": "done", "title": clip.title, "start": format_ts(clip.start_sec), "end": format_ts(clip.end_sec), "duration_sec": round(clip.duration_sec, 3), "output_file": str(prev_output), "error": "", "thumb_path": str(thumb_info.get("thumb_path") or ""), "thumb_prompt_path": str(thumb_info.get("prompt_path") or "")})
             skipped += 1
             finalized_count += 1
@@ -463,7 +463,7 @@ def run_job(
         padded_dur = max(0.0, padded_end - padded_start)
         if padded_dur <= 0.1:
             clip.status = "failed"
-            clip.error = "duração inválida após aplicar margens"
+            clip.error = "duraÃ§Ã£o invÃ¡lida apÃ³s aplicar margens"
             manifest.set_clip_status(clip.id, status="failed", error=clip.error)
             failed += 1
             finalized_count += 1
@@ -474,11 +474,14 @@ def run_job(
         # output paths
         category_dir = layout.long_dir if clip.category == "long" else layout.shorts_dir
         clip_index = int(clip.id[1:]) if len(clip.id) > 1 and clip.id[1:].isdigit() else idx
-        title_slug = slugify(clip.title, max_len=70) or clip.id.lower()
+        title_slug = slugify(clip.title, max_len=50) or clip.id.lower()
+        kind = "long" if clip.category == "long" else "short"
         clip_dir = category_dir / f"{clip_index:03d}_{title_slug}"
         ensure_dir(clip_dir)
-        out_file = clip_dir / f"{clip_index:03d}_{title_slug}.mp4"
-        tmp_file = clip_dir / f"{clip_index:03d}_{title_slug}.tmp.mp4"
+        # Nome curto dentro da pasta (a pasta já carrega o slug) para evitar MAX_PATH no Windows.
+        file_base = f"{clip_index:03d}_{kind}"
+        out_file = clip_dir / f"{file_base}.mp4"
+        tmp_file = clip_dir / f"{file_base}.tmp.mp4"
 
         logger.info("Renderizando %s (%s) %s-%s -> %s", clip.id, clip.category, format_ts(padded_start), format_ts(padded_end), out_file)
         manifest.set_clip_status(clip.id, status="running", title=clip.title, category=clip.category, started_at=now_iso(), output_path=str(out_file), error="")
@@ -503,8 +506,8 @@ def run_job(
                         v1_meta["bgm"] = {"path": str(bgm_path), "mode": config.bgm_mode, "volume_db": config.bgm_volume_db}
                         logger.info("BGM selecionada: %s", bgm_path.name)
                     else:
-                        v1_meta["bgm"] = {"path": "", "note": "nenhuma música encontrada"}
-                        logger.warning("BGM habilitada, mas nenhuma música encontrada em %s", config.bgm_dir)
+                        v1_meta["bgm"] = {"path": "", "note": "nenhuma mÃºsica encontrada"}
+                        logger.warning("BGM habilitada, mas nenhuma mÃºsica encontrada em %s", config.bgm_dir)
 
             # Subtitles (P0.2): prepare ASS before the main render so we can burn in a single encode.
             ass_path: Path | None = None
@@ -514,12 +517,12 @@ def run_job(
                 try:
                     if not bool(meta.get("has_audio", True)):
                         v1_meta["subtitles_status"] = "skipped_no_audio"
-                        logger.warning("Legenda ignorada para %s: fonte sem áudio.", clip.id)
+                        logger.warning("Legenda ignorada para %s: fonte sem Ã¡udio.", clip.id)
                     else:
                         from ..media.subtitles import words_cache_path_for_clip
                         cache_path = words_cache_path_for_clip(clip_dir)
                         transcribe_source: Path | None = None
-                        if cache_path.exists():
+                        if path_exists(cache_path):
                             # Cache hit: no media source needed for transcription.
                             transcribe_source = source_path
                         else:
@@ -535,13 +538,13 @@ def run_job(
                             ]
                             logger.debug("FFmpeg audio-extract cmd: %s", " ".join(audio_cmd))
                             audio_res = run_ffmpeg(audio_cmd, timeout=600)
-                            if audio_res.ok and tmp_audio.exists() and file_size(tmp_audio) > 0:
+                            if audio_res.ok and path_exists(tmp_audio) and file_size(tmp_audio) > 0:
                                 transcribe_source = tmp_audio
                             else:
-                                logger.warning("Extração de áudio falhou para %s (%s); usará fallback de 2-pass.", clip.id, (audio_res.output or audio_res.returncode))
-                                if tmp_audio.exists():
+                                logger.warning("ExtraÃ§Ã£o de Ã¡udio falhou para %s (%s); usarÃ¡ fallback de 2-pass.", clip.id, (audio_res.output or audio_res.returncode))
+                                if path_exists(tmp_audio):
                                     try:
-                                        tmp_audio.unlink()
+                                        path_unlink(tmp_audio, missing_ok=True)
                                     except OSError:
                                         pass
                                 tmp_audio = None
@@ -552,7 +555,7 @@ def run_job(
                             subs = generate_subtitles_for_clip(transcribe_source, clip_dir, config)
                             v1_meta["subtitles"] = subs
                             candidate = Path(subs["ass_path"]) if subs.get("ass_path") else None
-                            if candidate and candidate.exists() and candidate.stat().st_size > 0 and int(subs.get("words_count", 0)) > 0:
+                            if candidate and path_exists(candidate) and file_size(candidate) > 0 and int(subs.get("words_count", 0)) > 0:
                                 ass_path = candidate
                                 v1_meta["subtitles_status"] = "ready"
                                 logger.info("Legenda pronta para %s (%d palavras, single-pass).", clip.id, int(subs.get("words_count", 0)))
@@ -560,14 +563,14 @@ def run_job(
                                 v1_meta["subtitles_status"] = "empty"
                                 logger.warning("Legenda sem palavras/eventos para %s; renderizando sem burn-in.", clip.id)
                 except Exception as e:
-                    logger.warning("Legenda automática falhou para %s: %s", clip.id, e)
+                    logger.warning("Legenda automÃ¡tica falhou para %s: %s", clip.id, e)
                     v1_meta["subtitles"] = {"ok": False, "error": str(e)}
                     v1_meta["subtitles_status"] = "error"
                     ass_path = None
                 finally:
-                    if tmp_audio and tmp_audio.exists():
+                    if tmp_audio and path_exists(tmp_audio):
                         try:
-                            tmp_audio.unlink()
+                            path_unlink(tmp_audio, missing_ok=True)
                         except OSError:
                             pass
             elif config.subs_enabled and clip.category != "short":
@@ -590,9 +593,24 @@ def run_job(
             logger.debug("FFmpeg cmd: %s", " ".join(cmd_spec.cmd))
             res = run_ffmpeg(cmd_spec.cmd, timeout=3600)
             if not res.ok:
-                raise RuntimeError(res.output or f"ffmpeg retornou código {res.returncode}")
-            if not tmp_file.exists() or file_size(tmp_file) == 0:
-                raise RuntimeError("ffmpeg finalizou mas o arquivo de saída não foi criado corretamente")
+                raise RuntimeError(res.output or f"ffmpeg retornou cÃ³digo {res.returncode}")
+            tmp_exists = path_exists(tmp_file)
+            tmp_size = 0
+            size_err = None
+            if tmp_exists:
+                try:
+                    tmp_size = file_size(tmp_file)
+                except OSError as e:
+                    size_err = e
+            if (not tmp_exists) or (size_err is not None) or tmp_size == 0:
+                details = f"path={tmp_file}"
+                if size_err is not None:
+                    details += f" | erro_ao_ler_tamanho={size_err}"
+                elif not tmp_exists:
+                    details += " | arquivo nao encontrado (possivel caminho longo no Windows ou falha do ffmpeg)"
+                else:
+                    details += " | arquivo vazio (0 bytes)"
+                raise RuntimeError(f"ffmpeg finalizou mas o arquivo de saida nao foi criado corretamente ({details})")
 
             if ass_path and v1_meta.get("subtitles_status") == "ready":
                 v1_meta["subtitles_status"] = "burned_single_pass"
@@ -603,36 +621,36 @@ def run_job(
                     subs = generate_subtitles_for_clip(tmp_file, clip_dir, config)
                     v1_meta["subtitles"] = subs
                     candidate = Path(subs["ass_path"]) if subs.get("ass_path") else None
-                    if candidate and candidate.exists() and candidate.stat().st_size > 0 and int(subs.get("words_count", 0)) > 0:
+                    if candidate and path_exists(candidate) and file_size(candidate) > 0 and int(subs.get("words_count", 0)) > 0:
                         burned_tmp = clip_dir / "clip.subbed.tmp.mp4"
                         burn_spec = build_subtitle_burn_command(tmp_file, burned_tmp, candidate, config)
                         logger.debug("FFmpeg subtitle burn cmd (fallback): %s", " ".join(burn_spec.cmd))
                         sub_res = run_ffmpeg(burn_spec.cmd, timeout=3600)
-                        if sub_res.ok and burned_tmp.exists() and file_size(burned_tmp) > 0:
-                            tmp_file.unlink(missing_ok=True)
-                            burned_tmp.replace(tmp_file)
+                        if sub_res.ok and path_exists(burned_tmp) and file_size(burned_tmp) > 0:
+                            path_unlink(tmp_file, missing_ok=True)
+                            path_replace(burned_tmp, tmp_file)
                             v1_meta["subtitles_status"] = "burned_fallback_2pass"
                             logger.info("Legenda aplicada (fallback 2-pass) em %s (%d palavras).", clip.id, int(subs.get("words_count", 0)))
                         else:
                             logger.warning("Falha ao queimar legendas (fallback) em %s: %s", clip.id, sub_res.output)
                             v1_meta["subtitles_status"] = "burn_failed"
                             v1_meta["subtitles"]["burn_error"] = sub_res.output
-                            if burned_tmp.exists():
-                                burned_tmp.unlink(missing_ok=True)
+                            if path_exists(burned_tmp):
+                                path_unlink(burned_tmp, missing_ok=True)
                     else:
                         v1_meta["subtitles_status"] = "empty"
                         logger.warning("Legenda sem palavras/eventos para %s (fallback); mantendo sem burn-in.", clip.id)
                 except Exception as e:
-                    logger.warning("Legenda automática (fallback) falhou para %s: %s", clip.id, e)
+                    logger.warning("Legenda automÃ¡tica (fallback) falhou para %s: %s", clip.id, e)
                     v1_meta["subtitles"] = {"ok": False, "error": str(e)}
                     v1_meta["subtitles_status"] = "error"
 
             # validate output is readable
             probe_out = run_cmd([ffprobe_exe(), "-v", "error", "-show_format", "-of", "json", str(tmp_file)], timeout=60)
             if not probe_out.ok:
-                raise RuntimeError(f"saída gerada, mas ffprobe não conseguiu ler: {probe_out.output}")
+                raise RuntimeError(f"saÃ­da gerada, mas ffprobe nÃ£o conseguiu ler: {probe_out.output}")
 
-            tmp_file.replace(out_file)
+            path_replace(tmp_file, out_file)
             clip.status = "done"
             clip.output_path = str(out_file)
 
@@ -690,9 +708,9 @@ def run_job(
         except Exception as e:  # noqa: BLE001
             err = str(e)
             logger.exception("Falha no clipe %s: %s", clip.id, err)
-            if tmp_file.exists():
+            if path_exists(tmp_file):
                 try:
-                    tmp_file.unlink()
+                    path_unlink(tmp_file, missing_ok=True)
                 except OSError:
                     pass
             clip.status = "failed"
@@ -748,3 +766,4 @@ def run_job(
         "eta_sec": 0.0,
         "current_clip": "",
     }
+

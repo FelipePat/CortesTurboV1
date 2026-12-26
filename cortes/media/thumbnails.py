@@ -9,7 +9,7 @@ from typing import Any
 from ..config import RenderConfig
 from ..models import Clip
 from ..utils.engines import ffmpeg_exe, ffprobe_exe
-from ..utils.fs import ensure_dir, file_size, write_text_atomic
+from ..utils.fs import ensure_dir, file_size, path_exists, path_unlink, write_text_atomic
 from ..utils.subprocessx import run_cmd
 
 
@@ -92,7 +92,7 @@ def _extract_frame(video_path: Path, time_sec: float, out_path: Path) -> tuple[b
     res = run_cmd(cmd, timeout=120)
     if not res.ok:
         return False, res.output or f"ffmpeg falhou ao extrair frame ({time_sec}s)"
-    if not out_path.exists() or file_size(out_path) == 0:
+    if not path_exists(out_path) or file_size(out_path) == 0:
         return False, "frame não foi gerado"
     return True, ""
 
@@ -352,7 +352,7 @@ def prepare_thumbnail(
     url: str,
 ) -> ThumbnailResult:
     ensure_dir(clip_dir)
-    if not clip_video_path.exists():
+    if not path_exists(clip_video_path):
         return ThumbnailResult(ok=False, error=f"clip.mp4 não encontrado: {clip_video_path}")
 
     # Duration from ffprobe? we can approximate from clip duration by probing; but keep local/simple.
@@ -370,7 +370,7 @@ def prepare_thumbnail(
             c.error = err
         candidates.append(c)
 
-    valid_candidates = [c for c in candidates if c.path.exists() and file_size(c.path) > 0]
+    valid_candidates = [c for c in candidates if path_exists(c.path) and file_size(c.path) > 0]
     if not valid_candidates:
         return ThumbnailResult(ok=False, error="nenhum frame candidato pôde ser extraído", candidates=[asdict(c) | {"path": str(c.path)} for c in candidates])
 
@@ -385,8 +385,8 @@ def prepare_thumbnail(
     # Cleanup candidates (keep only base)
     for c in candidates:
         try:
-            if c.path.exists():
-                c.path.unlink()
+            if path_exists(c.path):
+                path_unlink(c.path, missing_ok=True)
         except OSError:
             pass
 
