@@ -219,6 +219,8 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 - **Encoding PT-BR em logs/nomes/slugs:** acentos corrompidos em logs e nomes de pastas/arquivos (`V��deo`, `pol-tica`, `cidad-os`) — reforça CA26/T43.
 - **Botões "Abrir pasta" e "Apagar" (relatado pelo dono, 2026-12-26):** no teste real, não funcionaram após o job concluir. Verificação Dril: o servidor local (PID 12360, porta 8011) não estava mais em execução quando checado (conexão recusada em /health; sem processo python). Causa provável: servidor foi encerrado/caiu após o término do job. Ações: investigar por que o servidor encerrou; garantir mensagem clara na UI quando backend estiver fora; validar `open-path`/`delete-clip` com servidor ativo; revisar formato do comando Windows `explorer /select,` (`server.py`) e cobertura de teste; considerar atalho local (copiar caminho já existe) como fallback.
 
+- **Sessões/janelas sem reiniciar Python (ideia do dono, 2026-12-26):** dono quer processar vários vídeos em sequência (um por vez; 2 simultâneos deixariam o PC lento) para agendar no YouTube, depois apagar. Desejo: abrir "nova janela/sessão" para editar outro vídeo sem reiniciar o servidor; ao fechar a janela/sessão, excluir os arquivos criados nela (após upload já feito). Direção proposta: 1 servidor rodando + múltiplas sessões na UI (abas/janelas lógicas), fila sequencial (1 job por vez), botão explícito "Nova sessão" e "Encerrar e apagar sessão" (confirmação forte), limpeza automática opcional de temporários/source ao finalizar job; evitar depender de fechar aba do navegador para deletar (evento não confiável). Escopo pós-V1.0 (não entra no CA atual).
+
 ## Decisões pendentes
 
 | ID | Decisão | O que bloqueia | Opções / recomendação |
