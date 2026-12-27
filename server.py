@@ -27,6 +27,21 @@ from cortes.paths import get_paths
 from cortes.pipeline.runner import JobError, run_job
 from cortes.utils.deps import check_all, check_optional, missing_required, quick_engine_status
 from cortes.utils.engines import ensure_managed_path
+from cortes.utils.fs import (
+    ensure_dir,
+    path_exists,
+    path_is_dir,
+    path_is_file,
+    path_open_read_binary,
+    path_read_bytes,
+    path_replace,
+    path_rmtree,
+    path_size,
+    path_unlink,
+    read_json,
+    read_text,
+    write_json_atomic,
+)
 
 ROOT = Path(__file__).resolve().parent
 _paths = get_paths()
@@ -724,17 +739,17 @@ def _safe_delete_path(p: Path) -> bool:
         rp.relative_to(OUTPUT_DIR.resolve())
     except Exception:
         return False
-    if not rp.exists():
+    if not path_exists(rp):
         return False
-    if rp.is_dir():
-        shutil.rmtree(rp, ignore_errors=False)
+    if path_is_dir(rp):
+        path_rmtree(rp, ignore_errors=False)
     else:
-        rp.unlink()
+        path_unlink(rp, missing_ok=False)
     return True
 
 
 def _files_for_manifest(manifest_path: Path) -> list[dict]:
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data = read_json(manifest_path)
     clips = data.get("clips", {}) or {}
     items: list[dict] = []
     def rel_url(p: Path) -> str:
@@ -749,7 +764,7 @@ def _files_for_manifest(manifest_path: Path) -> list[dict]:
         if not out:
             continue
         clip_mp4 = Path(out)
-        if not clip_mp4.exists():
+        if not path_exists(clip_mp4):
             continue
         clip_dir = clip_mp4.parent
         thumb = clip_dir / "thumb_base.png"
@@ -760,9 +775,9 @@ def _files_for_manifest(manifest_path: Path) -> list[dict]:
         publish_prompt = Path(str(publish.get("thumb_prompt.txt") or "")) if publish.get("thumb_prompt.txt") else None
         meta_path = clip_dir / "metadata.json"
         youtube_copy = None
-        if meta_path.exists():
+        if path_exists(meta_path):
             try:
-                meta_json = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta_json = read_json(meta_path)
                 y = meta_json.get("youtube")
                 if isinstance(y, dict) and (y.get("title") or y.get("description")):
                     youtube_copy = y
@@ -774,13 +789,13 @@ def _files_for_manifest(manifest_path: Path) -> list[dict]:
             "title": entry.get("title", ""),
             "url": rel_url(clip_mp4),
             "video_url": rel_url(clip_mp4),
-            "thumb_url": rel_url(publish_thumb) if publish_thumb and publish_thumb.exists() else (rel_url(thumb) if thumb.exists() else ""),
-            "prompt_url": rel_url(publish_prompt) if publish_prompt and publish_prompt.exists() else (rel_url(prompt) if prompt.exists() else ""),
+            "thumb_url": rel_url(publish_thumb) if publish_thumb and path_exists(publish_thumb) else (rel_url(thumb) if path_exists(thumb) else ""),
+            "prompt_url": rel_url(publish_prompt) if publish_prompt and path_exists(publish_prompt) else (rel_url(prompt) if path_exists(prompt) else ""),
             "status": entry.get("status", ""),
             "output_path": str(clip_mp4),
-            "publish_path": str(publish_video) if publish_video and publish_video.exists() else "",
-            "publish_url": rel_url(publish_video) if publish_video and publish_video.exists() else "",
-            "publish_dir": str((publish_video.parent) if publish_video and publish_video.exists() else (manifest_path.parent / "_publicar")),
+            "publish_path": str(publish_video) if publish_video and path_exists(publish_video) else "",
+            "publish_url": rel_url(publish_video) if publish_video and path_exists(publish_video) else "",
+            "publish_dir": str((publish_video.parent) if publish_video and path_exists(publish_video) else (manifest_path.parent / "_publicar")),
             "metadata_path": str(meta_path),
             "youtube": youtube_copy,
         })
@@ -841,22 +856,22 @@ class Handler(BaseHTTPRequestHandler):
         self._send_cors_preflight()
 
     def _serve_file(self, path: Path, *, download: bool = False) -> None:
-        if not path.exists() or not path.is_file():
-            return _error(self, 404, "Arquivo não encontrado.")
+        if not path_exists(path) or not path_is_file(path):
+            return _error(self, 404, "Arquivo n\u00e3o encontrado.")
         try:
             resolved = path.resolve()
             is_index = resolved == (FRONTEND_DIR / "index.html").resolve()
-            total = resolved.stat().st_size
+            total = path_size(resolved)
         except OSError:
-            return _error(self, 404, "Arquivo não encontrado.")
+            return _error(self, 404, "Arquivo n\u00e3o encontrado.")
         ctype, _ = mimetypes.guess_type(str(path))
         ctype = ctype or "application/octet-stream"
         rendered_index: bytes | None = None
         if is_index:
             try:
-                rendered_index = _render_index_html(resolved.read_bytes())
+                rendered_index = _render_index_html(path_read_bytes(resolved))
             except OSError:
-                return _error(self, 404, "Arquivo não encontrado.")
+                return _error(self, 404, "Arquivo n\u00e3o encontrado.")
             total = len(rendered_index)
             ctype = "text/html; charset=utf-8"
 
@@ -879,10 +894,10 @@ class Handler(BaseHTTPRequestHandler):
         source = None
         if rendered_index is None:
             try:
-                source = resolved.open("rb")
+                source = path_open_read_binary(resolved)
                 source.seek(start)
             except OSError:
-                return _error(self, 404, "Arquivo não encontrado.")
+                return _error(self, 404, "Arquivo n\u00e3o encontrado.")
         try:
             self.send_response(206 if partial else 200)
             self.send_header("Content-Type", ctype)
@@ -976,7 +991,7 @@ class Handler(BaseHTTPRequestHandler):
                     mp = None
             if mp and mp.exists():
                 try:
-                    data = json.loads(mp.read_text(encoding="utf-8"))
+                    data = read_json(mp)
                     clips = data.get("clips", {}) or {}
                     if isinstance(clips, dict) and clips:
                         total = len(clips)
@@ -1134,7 +1149,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return _error(self, 400, str(e))
             try:
-                manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
+                manifest_data = read_json(manifest)
             except Exception:
                 return _error(self, 400, "manifest.json inválido.")
             video = manifest_data.get("video", {}) or {}
@@ -1271,7 +1286,7 @@ class Handler(BaseHTTPRequestHandler):
                 if progress_cb:
                     progress_cb({"phase": "youtube-copy", "manifest": str(manifest_path), "current_clip": clip_id})
                 try:
-                    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    manifest_data = read_json(manifest_path)
                 except Exception:
                     return {"ok": False, "error": "manifest.json invalido.", "result": {"error": "manifest.json invalido."}}
                 clips = manifest_data.get("clips", {}) or {}
@@ -1290,7 +1305,7 @@ class Handler(BaseHTTPRequestHandler):
                 meta_obj: dict = {}
                 if meta_path.exists():
                     try:
-                        meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                        meta_obj = read_json(meta_path)
                     except Exception:
                         meta_obj = {}
                 video = manifest_data.get("video") if isinstance(manifest_data.get("video"), dict) else {}
@@ -1383,16 +1398,17 @@ class Handler(BaseHTTPRequestHandler):
                 pth.relative_to(DATA_DIR.resolve())
             except Exception:
                 return _error(self, 400, "Caminho inválido.")
-            if not pth.exists():
+            if not path_exists(pth):
                 return _error(self, 404, "Caminho não encontrado.")
             try:
                 if os.name == "nt":
-                    if pth.is_file():
+                    if path_is_file(pth):
                         subprocess.Popen(["explorer", "/select,", str(pth)])
                     else:
                         subprocess.Popen(["explorer", str(pth)])
                 else:
-                    subprocess.Popen(["xdg-open", str(pth)])
+                    opener = "open" if sys.platform == "darwin" else "xdg-open"
+                    subprocess.Popen([opener, str(pth)])
             except Exception as e:
                 return _error(self, 500, f"Falha ao abrir caminho: {e}")
             return _json_response(self, 200, {"ok": True, "path": str(pth)})
@@ -1407,7 +1423,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return _error(self, 400, str(e))
             try:
-                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest_data = read_json(manifest_path)
             except Exception:
                 return _error(self, 400, "manifest.json inválido.")
             clips = manifest_data.get("clips", {}) or {}
@@ -1437,7 +1453,7 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 pp = Path(pval)
                 try:
-                    if pp.exists() and _safe_delete_path(pp):
+                    if path_exists(pp) and _safe_delete_path(pp):
                         deleted.append(str(pp))
                 except Exception as e:
                     errors.append(f"Falha ao apagar publish ({key}): {e}")
@@ -1448,7 +1464,7 @@ class Handler(BaseHTTPRequestHandler):
                 pv = Path(pub_video)
                 for extra in [pv.with_suffix(".thumb.png"), pv.with_suffix(".thumb_prompt.txt"), pv.with_suffix(".metadata.json")]:
                     try:
-                        if extra.exists() and _safe_delete_path(extra):
+                        if path_exists(extra) and _safe_delete_path(extra):
                             deleted.append(str(extra))
                     except Exception:
                         pass
@@ -1463,9 +1479,7 @@ class Handler(BaseHTTPRequestHandler):
             manifest_data["clips"] = clips
             manifest_data["updated_at"] = now_iso()
             try:
-                atomic = manifest_path.with_suffix(".json.tmp")
-                atomic.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
-                atomic.replace(manifest_path)
+                write_json_atomic(manifest_path, manifest_data)
             except Exception as e:
                 return _error(self, 500, f"Falha ao atualizar manifest: {e}")
 

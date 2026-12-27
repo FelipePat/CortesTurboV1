@@ -56,6 +56,13 @@ def path_is_file(path: Path | str) -> bool:
         return False
 
 
+def path_is_dir(path: Path | str) -> bool:
+    try:
+        return os.path.isdir(_path_for_os(path))
+    except OSError:
+        return False
+
+
 def path_size(path: Path | str) -> int:
     return os.stat(_path_for_os(path)).st_size
 
@@ -135,6 +142,19 @@ def read_json(path: Path) -> Any:
 
 def path_copy2(src: Path | str, dst: Path | str) -> str:
     return shutil.copy2(_path_for_os(src), _path_for_os(dst))
+
+
+def path_rmtree(path: Path | str, *, ignore_errors: bool = False) -> None:
+    shutil.rmtree(_path_for_os(path), ignore_errors=ignore_errors)
+
+
+def path_read_bytes(path: Path | str) -> bytes:
+    with open(_path_for_os(path), "rb") as f:
+        return f.read()
+
+
+def path_open_read_binary(path: Path | str):
+    return open(_path_for_os(path), "rb")
 
 
 def file_size(path: Path) -> int:

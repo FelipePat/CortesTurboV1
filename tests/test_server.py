@@ -1146,3 +1146,143 @@ def test_youtube_copy_postop_visible_and_manifest_integrity(live_server, monkeyp
     # manifest deve continuar JSON valido e conter o resumo
     saved = json.loads(manifest.read_text(encoding="utf-8"))
     assert saved["clips"]["S001"]["youtube"]["title"] == "Titulo"
+
+
+def test_delete_clip_uses_long_path_helpers(live_server, monkeypatch) -> None:
+    base, _httpd, _thread, data_dir = live_server
+    long_name = "clip_longo_teste"
+    job_dir = data_dir / "output" / "job_longo_teste"
+    clip_dir = job_dir / "shorts" / long_name
+    clip_dir.mkdir(parents=True)
+    clip_mp4 = clip_dir / f"{long_name}.mp4"
+    clip_mp4.write_bytes(b"video")
+    pub_dir = job_dir / "_publicar" / "short"
+    pub_dir.mkdir(parents=True)
+    pub_mp4 = pub_dir / f"{long_name}.mp4"
+    pub_mp4.write_bytes(b"video")
+    manifest = job_dir / "manifest.json"
+    manifest.write_text(json.dumps({
+        "clips": {
+            "S001": {
+                "category": "short",
+                "title": "Clipe longo",
+                "status": "done",
+                "output_path": str(clip_mp4),
+                "publish": {"video": str(pub_mp4)},
+            }
+        }
+    }), encoding="utf-8")
+
+    calls = {"exists": [], "is_dir": [], "rmtree": [], "unlink": [], "read_json": 0, "write_json_atomic": 0}
+    real_exists = server.path_exists
+    real_is_dir = server.path_is_dir
+    real_rmtree = server.path_rmtree
+    real_unlink = server.path_unlink
+    real_read_json = server.read_json
+    real_write_json_atomic = server.write_json_atomic
+
+    def spy_exists(p):
+        calls["exists"].append(str(p))
+        return real_exists(p)
+
+    def spy_is_dir(p):
+        calls["is_dir"].append(str(p))
+        return real_is_dir(p)
+
+    def spy_rmtree(p, ignore_errors=False):
+        calls["rmtree"].append(str(p))
+        return real_rmtree(p, ignore_errors=ignore_errors)
+
+    def spy_unlink(p, missing_ok=True):
+        calls["unlink"].append(str(p))
+        return real_unlink(p, missing_ok=missing_ok)
+
+    def spy_read_json(p):
+        calls["read_json"] += 1
+        return real_read_json(p)
+
+    def spy_write_json_atomic(p, data):
+        calls["write_json_atomic"] += 1
+        return real_write_json_atomic(p, data)
+
+    monkeypatch.setattr(server, "path_exists", spy_exists)
+    monkeypatch.setattr(server, "path_is_dir", spy_is_dir)
+    monkeypatch.setattr(server, "path_rmtree", spy_rmtree)
+    monkeypatch.setattr(server, "path_unlink", spy_unlink)
+    monkeypatch.setattr(server, "read_json", spy_read_json)
+    monkeypatch.setattr(server, "write_json_atomic", spy_write_json_atomic)
+
+    code, _h, body = _post(base, "/api/delete-clip", payload={"manifest": str(manifest), "clip_id": "S001"})
+    assert code == 200 and body["ok"] is True
+    assert not clip_dir.exists()
+    assert not pub_mp4.exists()
+    assert calls["read_json"] >= 1
+    assert calls["write_json_atomic"] >= 1
+    assert any(str(clip_dir) in p for p in calls["exists"])
+    assert any(str(clip_dir) in p for p in calls["rmtree"]) or any(str(pub_mp4) in p for p in calls["unlink"])
+
+
+def test_delete_clip_long_path_windows_style(live_server, monkeypatch) -> None:
+    """Simula cen?rio de caminho longo: delete usa helpers long-path e remove a pasta do clipe."""
+    base, _httpd, _thread, data_dir = live_server
+    job_dir = data_dir / "output" / "job-long"
+    clip_dir = job_dir / "shorts" / ("x" * 40)
+    clip_dir.mkdir(parents=True)
+    clip_mp4 = clip_dir / (("y" * 40) + ".mp4")
+    clip_mp4.write_bytes(b"video")
+    manifest = job_dir / "manifest.json"
+    manifest.write_text(json.dumps({
+        "clips": {"S001": {"status": "done", "output_path": str(clip_mp4), "publish": {}}}
+    }), encoding="utf-8")
+
+    seen = {"rmtree": [], "exists": []}
+    real_exists = server.path_exists
+    real_rmtree = server.path_rmtree
+
+    monkeypatch.setattr(server, "path_exists", lambda p: (seen["exists"].append(str(p)), real_exists(p))[1])
+    monkeypatch.setattr(server, "path_rmtree", lambda p, ignore_errors=False: (seen["rmtree"].append(str(p)), real_rmtree(p, ignore_errors=ignore_errors))[1])
+
+    code, _h, body = _post(base, "/api/delete-clip", payload={"manifest": str(manifest), "clip_id": "S001"})
+    assert code == 200 and body["ok"] is True
+    assert not clip_dir.exists()
+    assert seen["rmtree"], "delete-clip deve usar path_rmtree (long-path safe)"
+
+
+def test_open_path_uses_long_path_helpers(live_server, monkeypatch) -> None:
+    base, _httpd, _thread, data_dir = live_server
+    target = data_dir / "output" / ("pasta_" + ("z" * 80))
+    target.mkdir(parents=True)
+
+    calls = {"exists": [], "is_file": []}
+    real_exists = server.path_exists
+    real_is_file = server.path_is_file
+
+    monkeypatch.setattr(server, "path_exists", lambda p: (calls["exists"].append(str(p)), real_exists(p))[1])
+    monkeypatch.setattr(server, "path_is_file", lambda p: (calls["is_file"].append(str(p)), real_is_file(p))[1])
+
+    opened = {}
+
+    class _P:
+        def __init__(self, *args, **kwargs):
+            opened["args"] = args
+            opened["kwargs"] = kwargs
+
+    monkeypatch.setattr(server.subprocess, "Popen", _P)
+
+    code, _h, body = _post(base, "/api/open-path", payload={"path": str(target)})
+    assert code == 200 and body["ok"] is True
+    assert calls["exists"], "open-path deve usar path_exists (long-path safe)"
+    assert calls["is_file"], "open-path deve usar path_is_file (long-path safe)"
+    assert opened["args"][0][0] in ("explorer", "xdg-open", "open")
+
+
+def test_open_path_missing_uses_long_path_helper(live_server, monkeypatch) -> None:
+    base, _httpd, _thread, data_dir = live_server
+    missing = data_dir / "output" / ("nao_existe_" + ("n" * 80))
+    calls = []
+    real_exists = server.path_exists
+    monkeypatch.setattr(server, "path_exists", lambda p: (calls.append(str(p)), real_exists(p))[1])
+
+    code, _h, body = _post(base, "/api/open-path", payload={"path": str(missing)})
+    assert code == 404
+    assert calls, "open-path deve consultar exist?ncia via helper long-path"

@@ -3,7 +3,7 @@
   const BASE = window.location.origin; // mesma origem (servido por server.py)
   const tokenMeta = document.querySelector('meta[name="cortes-control-token"]');
   const CONTROL_TOKEN = tokenMeta ? String(tokenMeta.content || '') : '';
-  const CONNECTION_ERROR = 'Backend local não está rodando. Rode `python server.py` na pasta do projeto.';
+  const CONNECTION_ERROR = 'Sem conexão com o backend local (servidor parado ou recusou a conexão). Abra o CortesTURBO ou rode `python server.py` na pasta do projeto e clique em "Verificar conexão".';
   const $ = (id) => document.getElementById(id);
   let jobId = null;
   let manifest = null;
@@ -656,6 +656,53 @@
       notice(error.message, 'error');
     }
   });
+  function resetUiForNewCut() {
+    stopPolling();
+    stopEtaTick();
+    jobId = null;
+    manifest = null;
+    activeJob = false;
+    busy = false;
+    polling = false;
+    pollFailures = 0;
+    fileSignature = '';
+    etaSnapshot = { etaSec: null, elapsedSec: 0, receivedAt: 0, phase: '', status: '' };
+    copyCache.clear();
+    copyInflight.clear();
+
+    $('clip-count').textContent = '0 CORTES';
+    $('clips').replaceChildren();
+    $('queue-empty').hidden = false;
+    $('results').replaceChildren();
+    $('results-empty').hidden = false;
+    $('file-count').textContent = '0 ARQUIVOS';
+    $('progress-area').hidden = true;
+    $('progress').value = 0;
+    $('progress').max = 1;
+    $('job-status').textContent = 'Aguardando';
+    $('progress-text').textContent = '0 / 0';
+    $('eta-text').textContent = 'ETA: --:--';
+    $('elapsed-text').textContent = 'Decorrido: 00:00';
+    $('resume').disabled = true;
+    $('thumbs').disabled = true;
+
+    $('url').value = '';
+    $('source-file').value = '';
+    setGeminiPrompt();
+
+    lock(false);
+    notice('Pronto para um novo corte. Os arquivos anteriores n\u00e3o foram apagados.', 'success');
+  }
+
+  const newCutBtn = document.getElementById('new-cut');
+  if (newCutBtn) newCutBtn.addEventListener('click', () => {
+    if (activeJob || busy) {
+      const ok = confirm('H\u00e1 um job em andamento ou opera\u00e7\u00e3o ativa. Limpar a tela para iniciar um novo corte? (os arquivos n\u00e3o ser\u00e3o apagados)');
+      if (!ok) return;
+    }
+    resetUiForNewCut();
+  });
+
   $('check').addEventListener('click', () => check());
   $('crop').addEventListener('change', () => { $('crop-x').disabled = $('crop').value !== 'custom'; });
   $('bgm').addEventListener('change', () => { $('bgm-file').disabled = $('bgm').value !== 'file'; $('bgm-file').required = $('bgm').value === 'file'; });

@@ -105,3 +105,88 @@ def test_ensure_dir_uses_long_path_helper(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert str(seen['p']).replace('\\', '/').endswith('sub/dir')
     assert str(seen['p']).startswith('XXLONG:')
     assert seen['exist_ok'] is True
+
+
+def test_path_is_dir_uses_long_path_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, str] = {}
+
+    def fake_isdir(p: str) -> bool:
+        seen['p'] = p
+        return True
+
+    monkeypatch.setattr(fs.os.path, 'isdir', fake_isdir)
+    monkeypatch.setattr(fs, '_win_long_path_str', lambda p: 'XXLONG:' + str(p))
+    assert fs.path_is_dir(Path('abc')) is True
+    assert seen['p'] == 'XXLONG:abc'
+
+
+def test_path_rmtree_uses_long_path_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_rmtree(p: str, ignore_errors: bool = False):
+        seen['p'] = p
+        seen['ignore_errors'] = ignore_errors
+
+    monkeypatch.setattr(fs.shutil, 'rmtree', fake_rmtree)
+    monkeypatch.setattr(fs, '_win_long_path_str', lambda p: 'XXLONG:' + str(p))
+    fs.path_rmtree('abc/def')
+    assert seen['p'] == 'XXLONG:abc/def'
+    assert seen['ignore_errors'] is False
+
+
+def test_path_read_bytes_uses_long_path_helper(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / 'x.bin'
+    target.write_bytes(b'hello')
+    seen: dict[str, str] = {}
+    real_open = open
+
+    def fake_open(p, mode='r', *a, **kw):
+        seen['p'] = p
+        return real_open(str(target), mode, *a, **kw)
+
+    monkeypatch.setattr('builtins.open', fake_open)
+    monkeypatch.setattr(fs, '_win_long_path_str', lambda p: 'XXLONG:' + str(p))
+    assert fs.path_read_bytes('abc') == b'hello'
+    assert seen['p'] == 'XXLONG:abc'
+
+
+def test_path_open_read_binary_uses_long_path_helper(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / 'x.bin'
+    target.write_bytes(b'hello')
+    seen: dict[str, str] = {}
+    real_open = open
+
+    def fake_open(p, mode='r', *a, **kw):
+        seen['p'] = p
+        return real_open(str(target), mode, *a, **kw)
+
+    monkeypatch.setattr('builtins.open', fake_open)
+    monkeypatch.setattr(fs, '_win_long_path_str', lambda p: 'XXLONG:' + str(p))
+    with fs.path_open_read_binary('abc') as f:
+        assert f.read() == b'hello'
+    assert seen['p'] == 'XXLONG:abc'
+
+
+def test_path_replace_uses_long_path_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, str] = {}
+
+    def fake_replace(src: str, dst: str):
+        seen['src'] = src
+        seen['dst'] = dst
+
+    monkeypatch.setattr(fs.os, 'replace', fake_replace)
+    monkeypatch.setattr(fs, '_win_long_path_str', lambda p: 'XXLONG:' + str(p))
+    fs.path_replace('a', 'b')
+    assert seen == {'src': 'XXLONG:a', 'dst': 'XXLONG:b'}
+
+
+def test_path_unlink_uses_long_path_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, str] = {}
+
+    def fake_unlink(p: str):
+        seen['p'] = p
+
+    monkeypatch.setattr(fs.os, 'unlink', fake_unlink)
+    monkeypatch.setattr(fs, '_win_long_path_str', lambda p: 'XXLONG:' + str(p))
+    fs.path_unlink('abc')
+    assert seen['p'] == 'XXLONG:abc'
