@@ -227,13 +227,27 @@ def _group_words(words: list[WordTS], words_per_line: int, max_lines: int) -> li
     return groups
 
 
-def _subs_style(config: RenderConfig) -> dict[str, int | str]:
+def effective_subs_margin_v(config: RenderConfig, *, layout: str | None = None, height: int | None = None) -> tuple[int, bool]:
+    """Retorna (margin_v_efetiva, clamp_aplicado) ancorando legendas ao topo no split."""
+    lay = str(layout if layout is not None else getattr(config, "short_layout", "fill") or "fill").strip().lower()
+    h = int(height if height is not None else getattr(config, "short_height", 1920) or 1920)
+    base = int(getattr(config, "subs_margin_v", 320) or 320)
+    margin = base + (h // 2) if lay == "split_top" else base
+    max_margin = max(120, h - 120)
+    clamped = margin > max_margin
+    if clamped:
+        margin = max_margin
+    margin = max(120, margin)
+    return margin, clamped
+
+
+def _subs_style(config: RenderConfig, *, margin_v_override: int | None = None) -> dict[str, int | str]:
     preset = str(getattr(config, "subs_preset", "clean") or "clean").lower().strip()
     # Professional defaults for 1080x1920 shorts: readable, small footprint, safe bottom margin.
     style = {
         "font": config.subs_font or "Arial Black",
         "size": int(config.subs_font_size or 74),
-        "margin_v": int(config.subs_margin_v or 320),
+        "margin_v": int(margin_v_override if margin_v_override is not None else (config.subs_margin_v or 320)),
         "margin_lr": 90,
         "outline": 4,
         "shadow": 1,
@@ -252,15 +266,18 @@ def _subs_style(config: RenderConfig) -> dict[str, int | str]:
         style.update({"secondary": "&H0000FFFF"})
     # Clamp for safety
     style["size"] = max(48, min(96, int(style["size"])))
-    style["margin_v"] = max(120, min(700, int(style["margin_v"])))
+    # Quando margin_v_override vem calculado (split_top), respeita limite pelo frame (até 1800),
+    # senão mantém clamp legado para evitar valores absurdos.
+    mv_max = 1800 if margin_v_override is not None else 700
+    style["margin_v"] = max(120, min(mv_max, int(style["margin_v"])))
     style["words_per_line"] = max(1, min(6, int(style["words_per_line"])))
     style["max_lines"] = max(1, min(2, int(style["max_lines"])))
     return style
 
 
-def build_ass_karaoke(words: list[WordTS], config: RenderConfig, play_res: tuple[int, int] = (1080, 1920)) -> str:
+def build_ass_karaoke(words: list[WordTS], config: RenderConfig, play_res: tuple[int, int] = (1080, 1920), *, margin_v: int | None = None) -> str:
     w_res, h_res = play_res
-    st = _subs_style(config)
+    st = _subs_style(config, margin_v_override=margin_v)
     font = str(st["font"])
     size = int(st["size"])
     margin_v = int(st["margin_v"])
@@ -313,7 +330,7 @@ def words_cache_path_for_clip(clip_dir: Path) -> Path:
     return clip_dir / "subs_words.json"
 
 
-def generate_subtitles_for_clip(clip_video_path: Path, clip_dir: Path, config: RenderConfig) -> dict[str, Any]:
+def generate_subtitles_for_clip(clip_video_path: Path, clip_dir: Path, config: RenderConfig, *, margin_v: int | None = None) -> dict[str, Any]:
     ensure_dir(clip_dir)
     cache = words_cache_path_for_clip(clip_dir)
     if cache.exists():
@@ -326,10 +343,10 @@ def generate_subtitles_for_clip(clip_video_path: Path, clip_dir: Path, config: R
         words = transcribe_words(clip_video_path, config)
         cache.write_text(json.dumps({"words": [asdict(w) for w in words]}, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    ass = build_ass_karaoke(words, config, play_res=(1080, 1920))
+    ass = build_ass_karaoke(words, config, play_res=(1080, 1920), margin_v=margin_v)
     out = ass_path_for_clip(clip_dir)
     write_text_atomic(out, ass)
-    return {"ok": True, "ass_path": str(out), "words_count": len(words), "cache_path": str(cache)}
+    return {"ok": True, "ass_path": str(out), "words_count": len(words), "cache_path": str(cache), "margin_v": margin_v}
 
 
 def ffmpeg_escape_filter_path(path: Path) -> str:

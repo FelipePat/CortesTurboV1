@@ -40,12 +40,13 @@ def load_manifest(path: Path) -> Manifest:
 
 def init_manifest(base: dict[str, Any], existing: Manifest | None = None) -> Manifest:
     if existing and existing.data:
-        # merge base keys without destroying clip statuses
-        merged = dict(base)
+        # merge base keys without destroying clip statuses or metadata ?til (ex.: source_deleted)
+        merged = dict(existing.data)
+        merged.update(base)
         merged_clips = dict(existing.data.get("clips", {}) or {})
         merged["clips"] = merged_clips
-        # preserve created_at
-        if existing.data.get("created_at") and not merged.get("created_at"):
+        # preserve created_at original
+        if existing.data.get("created_at") and not base.get("created_at"):
             merged["created_at"] = existing.data["created_at"]
         existing.data = merged
         existing.save()

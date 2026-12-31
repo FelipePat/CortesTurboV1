@@ -271,3 +271,78 @@ def test_batch_per_job_overrides_still_win_over_cli_defaults(tmp_path: Path, mon
     assert res["total_jobs"] == 1 and res["failed_jobs"] == 0
     assert captured[0].short_crop == "right"
     assert captured[0].video_crf == 28
+
+def test_parse_run_batch_accept_layout_flags(no_managed_path) -> None:
+    parser = cli._build_parser()
+    args = parser.parse_args([
+        "parse", "--gemini", "g.txt",
+        "--short-layout", "split_top",
+        "--short-layout-bottom", "title",
+        "--broll-dir", "assets/broll",
+        "--short-title", "Oi",
+        "--short-title-font", "Arial",
+        "--short-title-fontsize", "64",
+        "--short-bottom-color", "#112233",
+    ])
+    assert args.short_layout == "split_top"
+    assert args.short_layout_bottom == "title"
+    assert args.broll_dir == "assets/broll"
+    assert args.short_title == "Oi"
+    assert args.short_title_font == "Arial"
+    assert args.short_title_fontsize == 64
+    assert args.short_bottom_color == "#112233"
+    cfg = cli._config_from_args(args)
+    assert cfg.short_layout == "split_top"
+    assert cfg.short_layout_bottom == "title"
+    assert cfg.short_broll_dir == "assets/broll"
+    assert cfg.short_title_text == "Oi"
+    assert cfg.short_title_font == "Arial"
+    assert cfg.short_title_fontsize == 64
+    assert cfg.short_bottom_color == "#112233"
+
+    args_run = parser.parse_args(["run", "--gemini", "g.txt", "--short-layout", "split_top", "--short-layout-bottom", "broll"])
+    assert args_run.short_layout == "split_top"
+    assert args_run.short_layout_bottom == "broll"
+    cfg_run = cli._config_from_args(args_run)
+    assert cfg_run.short_layout == "split_top"
+    assert cfg_run.short_layout_bottom == "broll"
+
+    args_batch = parser.parse_args(["batch", "--queue", "q.json", "--short-layout", "split_top"])
+    assert args_batch.short_layout == "split_top"
+    cfg_batch = cli._config_from_args(args_batch)
+    assert cfg_batch.short_layout == "split_top"
+
+
+def test_resume_preserves_and_overrides_layout(tmp_path: Path, monkeypatch, no_managed_path) -> None:
+    config = _manifest_config()
+    config.update({
+        "short_layout": "split_top",
+        "short_layout_bottom": "blur",
+        "short_broll_dir": "assets/broll",
+        "short_title_text": "Titulo",
+        "short_title_font": "Arial",
+        "short_title_fontsize": 72,
+        "short_bottom_color": "black",
+    })
+    manifest = _write_manifest(tmp_path, config)
+    captured: dict = {}
+
+    def fake_run_job(job, **kwargs):
+        captured["config"] = kwargs["config"]
+        return {"manifest": str(manifest), "processed": 0, "skipped": 0, "failed": 0, "total": 1}
+
+    monkeypatch.setattr(cli, "run_job", fake_run_job)
+
+    # sem override: preserva
+    assert cli.main(["resume", "--manifest", str(manifest)]) == 0
+    cfg = captured["config"]
+    assert cfg.short_layout == "split_top"
+    assert cfg.short_layout_bottom == "blur"
+    assert cfg.short_title_text == "Titulo"
+
+    # override expl?cito: aplica
+    assert cli.main(["resume", "--manifest", str(manifest), "--short-layout", "fill", "--short-layout-bottom", "title", "--short-title", "Novo"]) == 0
+    cfg2 = captured["config"]
+    assert cfg2.short_layout == "fill"
+    assert cfg2.short_layout_bottom == "title"
+    assert cfg2.short_title_text == "Novo"

@@ -486,6 +486,52 @@ def _apply_config_payload(data: dict, cfg: RenderConfig) -> RenderConfig:
     cfg.thumb_candidates = _safe_int(data.get("thumb_candidates"), cfg.thumb_candidates, 1, 10, "thumb_candidates")
     cfg.thumb_offset_sec = _safe_float(data.get("thumb_offset"), cfg.thumb_offset_sec, 0.0, 30.0, "thumb_offset")
     cfg.thumb_step_sec = _safe_float(data.get("thumb_step"), cfg.thumb_step_sec, 0.5, 30.0, "thumb_step")
+
+    # Limpeza da fonte baixada após concluir com sucesso (default: ligado).
+    # Nunca apaga source_file local externo (proteção aplicada no runner).
+    if "delete_source" in data:
+        cfg.delete_source_after_done = bool(data.get("delete_source"))
+    if bool(data.get("no_delete_source")):
+        cfg.delete_source_after_done = False
+    if bool(data.get("keep_source")):
+        cfg.delete_source_after_done = False
+
+    # T53 - layout split (1.x)
+    if data.get("short_layout") is not None and str(data.get("short_layout")).strip() != "":
+        short_layout = str(data.get("short_layout")).strip().lower()
+        if short_layout not in {"fill", "split_top"}:
+            raise ValueError("short_layout deve ser fill ou split_top.")
+        cfg.short_layout = short_layout
+    if data.get("short_layout_bottom") is not None and str(data.get("short_layout_bottom")).strip() != "":
+        short_layout_bottom = str(data.get("short_layout_bottom")).strip().lower()
+        if short_layout_bottom not in {"blur", "broll", "title", "solid"}:
+            raise ValueError("short_layout_bottom deve ser blur, broll, title ou solid.")
+        cfg.short_layout_bottom = short_layout_bottom
+    if data.get("broll_dir") is not None:
+        raw_broll = str(data.get("broll_dir") or "").strip() or cfg.short_broll_dir
+        candidate = Path(raw_broll).expanduser()
+        is_rel = not candidate.is_absolute()
+        if is_rel:
+            candidate = (DATA_DIR / candidate)
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(DATA_DIR.resolve())
+        except Exception as e:
+            raise ValueError("broll_dir deve ficar dentro da pasta de dados do CortesTURBO.") from e
+        # A8: preservar forma relativa quando entrada for relativa (evita vazar caminho absoluto).
+        cfg.short_broll_dir = str(resolved.relative_to(DATA_DIR.resolve())) if is_rel else str(resolved)
+    if data.get("short_title") is not None:
+        cfg.short_title_text = str(data.get("short_title") or "")
+    if data.get("short_title_font") is not None:
+        cfg.short_title_font = str(data.get("short_title_font") or "").strip() or cfg.short_title_font
+    if data.get("short_title_fontsize") is not None and str(data.get("short_title_fontsize")).strip() != "":
+        cfg.short_title_fontsize = _safe_int(data.get("short_title_fontsize"), cfg.short_title_fontsize, 24, 120, "short_title_fontsize")
+    if data.get("short_bottom_color") is not None:
+        color = str(data.get("short_bottom_color") or "").strip() or cfg.short_bottom_color
+        import re as _re
+        if not _re.fullmatch(r"(?:[A-Za-z][A-Za-z0-9_]*|#[0-9A-Fa-f]{6})", color):
+            raise ValueError("short_bottom_color inválida. Use nome seguro (ex.: black) ou hex #RRGGBB.")
+        cfg.short_bottom_color = color
     return cfg
 
 

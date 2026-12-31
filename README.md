@@ -275,10 +275,38 @@ python -m cortes run --url "https://www.youtube.com/watch?v=VIDEO_ID" --gemini "
 python -m cortes run --url "https://www.youtube.com/watch?v=VIDEO_ID" --gemini ".\jobs\meu_video.txt" --only-shorts --smart-crop --subs --subs-model auto
 ```
 
+### Shorts com layout split (1.x)
+
+Split layout (opcional) mostra o video na metade de cima (1080x960) e conteudo na metade de baixo (1080x960) em um canvas 9:16 (1080x1920).
+
+- `--short-layout fill` (padrao): comportamento atual, tela cheia.
+- `--short-layout split_top`: ativa layout dividido.
+- `--short-layout-bottom blur|broll|title|solid` (padrao: `blur`).
+- `--broll-dir`: pasta de b-roll (default `assets/broll`, relativa a `DATA_DIR`; extensoes: `.mp4/.mov/.mkv/.webm/.m4v`). No modo `broll`, um video e escolhido de forma deterministica e repetido em loop; o audio do b-roll e descartado.
+- `--short-title`: texto do rodape no modo `title` (vazio usa o titulo do corte).
+- `--short-bottom-color`: cor do fundo inferior (`black` ou `#RRGGBB`) nos modos `solid`/`title`.
+
+Exemplos:
+
+```powershell
+# Split com fundo blur (padrao do split)
+python -m cortes run --url "https://www.youtube.com/watch?v=SEU_VIDEO" --gemini .\jobs\resposta_gemini.txt --only-shorts --short-layout split_top
+
+# Split com b-roll (coloque videos em Documentos\CortesTURBO\assets\broll)
+python -m cortes run --url "https://www.youtube.com/watch?v=SEU_VIDEO" --gemini .\jobs\resposta_gemini.txt --only-shorts --short-layout split_top --short-layout-bottom broll --broll-dir assets\broll
+
+# Split com titulo
+python -m cortes run --url "https://www.youtube.com/watch?v=SEU_VIDEO" --gemini .\jobs\resposta_gemini.txt --only-shorts --short-layout split_top --short-layout-bottom title --short-title "MINHA FRASE"
+```
+
+Limitacoes: o b-roll e local e de responsabilidade do usuario (direitos/licenca). No modo API, `broll_dir` e restrito a pasta de dados do CortesTURBO por seguranca.
+
 ### Usar v?deo local (sem baixar)
 ```powershell
 python -m cortes run --source-file "C:\Videos\meu-video.mp4" --gemini ".\jobs\meu_video.txt" --only-shorts --dry-run
 ```
+
+> **Limpeza da fonte (padrão):** após concluir os cortes com sucesso, o CortesTURBO apaga o vídeo bruto baixado em output/<job>/source/ para economizar espaço. Isso **não** acontece em dry-run, em cancelamento/falha (para permitir retomar) e **nunca** apaga arquivo local informado por --source-file. Para manter a fonte baixada, use --no-delete-source.
 
 ### Retomar um job interrompido
 ```powershell

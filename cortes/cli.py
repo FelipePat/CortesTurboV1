@@ -29,6 +29,13 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--auto-hw", action="store_true", help="Usa encoder de hardware automaticamente quando dispon?vel (nvenc/qsv/amf)")
         sp.add_argument("--short-crop", choices=["center", "left", "right", "custom", "smart"], default="center", help="Enquadramento do short 9:16 (smart=foco em falante/rosto)")
         sp.add_argument("--crop-x", type=float, default=0.5, help="Posi??o horizontal do crop custom (0.0=esq, 1.0=dir)")
+        sp.add_argument("--short-layout", choices=["fill", "split_top"], default="fill", help="Layout do short 9:16: fill (padrão) ou split_top (vídeo em cima)")
+        sp.add_argument("--short-layout-bottom", choices=["blur", "broll", "title", "solid"], default="blur", help="Conteúdo inferior no split_top: blur|broll|title|solid")
+        sp.add_argument("--broll-dir", default="assets/broll", help="Pasta de b-roll (relativa ao DATA_DIR quando relativo)")
+        sp.add_argument("--short-title", default="", help="Texto do título (bottom=title). Vazio usa o título do corte")
+        sp.add_argument("--short-title-font", default="Arial", help="Fonte do título (nome ou caminho .ttf/.otf)")
+        sp.add_argument("--short-title-fontsize", type=int, default=72, help="Tamanho da fonte do título (default: 72)")
+        sp.add_argument("--short-bottom-color", default="black", help="Cor do fundo inferior (solid/title): nome ou #RRGGBB")
         sp.add_argument("--video-encoder", default=None, help="Encoder de v?deo (ex.: libx264, h264_nvenc). Se omitido, usa o perfil")
         sp.add_argument("--video-preset", default=None, help="Preset do encoder. Se omitido, usa o perfil")
         sp.add_argument("--video-crf", type=int, default=None, help="CRF/CQ de qualidade. Se omitido, usa o perfil")
@@ -49,6 +56,8 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--subs", action="store_true", help="Ativa legendas karaok? (faster-whisper local)")
         sp.add_argument("--no-subs", action="store_true", help="Desativa legendas")
         sp.add_argument("--subs-model", default="auto", help="Modelo whisper: auto|small|medium (default: auto)")
+
+        sp.add_argument("--delete-source", action=argparse.BooleanOptionalAction, default=True, help="Ap?s concluir com sucesso, apaga a fonte baixada em output/<job>/source/ (default: ligado). NUNCA apaga --source-file local externo.")
 
     sp_parse = sub.add_parser("parse", help="Faz dry-run do parsing do texto Gemini e gera parsed_clips.json")
     sp_parse.add_argument("--url", default="", help="URL do vídeo do YouTube")
@@ -84,6 +93,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_resume.add_argument("--auto-hw", action="store_true", help="Auto-detecta encoder de hardware")
     sp_resume.add_argument("--short-crop", choices=["center", "left", "right", "custom", "smart"], default=None)
     sp_resume.add_argument("--crop-x", type=float, default=None)
+    sp_resume.add_argument("--short-layout", choices=["fill", "split_top"], default=None)
+    sp_resume.add_argument("--short-layout-bottom", choices=["blur", "broll", "title", "solid"], default=None)
+    sp_resume.add_argument("--broll-dir", default=None)
+    sp_resume.add_argument("--short-title", default=None)
+    sp_resume.add_argument("--short-title-font", default=None)
+    sp_resume.add_argument("--short-title-fontsize", type=int, default=None)
+    sp_resume.add_argument("--short-bottom-color", default=None)
     sp_resume.add_argument("--smart-crop", action="store_true")
     sp_resume.add_argument("--no-smart-crop", action="store_true")
     sp_resume.add_argument("--bgm", default="")
@@ -94,6 +110,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sp_resume.add_argument("--no-subs", action="store_true")
     sp_resume.add_argument("--subs-model", default=None, help="Sobrescreve o modelo de legenda (default: preserva)")
     sp_resume.add_argument("--no-thumbs", action="store_true")
+
+    sp_resume.add_argument("--delete-source", action=argparse.BooleanOptionalAction, default=None, help="Sobrescreve a limpeza da fonte baixada (default: preserva o manifest)")
 
     sp_thumbs = sub.add_parser("thumbs", help="Gera/rega thumbnails e prompts para clipes já renderizados")
     sp_thumbs.add_argument("--manifest", required=True, help="Caminho para manifest.json")
@@ -134,6 +152,23 @@ def _config_from_args(args: argparse.Namespace) -> RenderConfig:
         cfg.short_crop = str(args.short_crop)
     if hasattr(args, "crop_x"):
         cfg.short_crop_x = float(args.crop_x)
+    if hasattr(args, "short_layout") and getattr(args, "short_layout", None) is not None:
+        cfg.short_layout = str(args.short_layout)
+    if hasattr(args, "short_layout_bottom") and getattr(args, "short_layout_bottom", None) is not None:
+        cfg.short_layout_bottom = str(args.short_layout_bottom)
+    if hasattr(args, "broll_dir") and getattr(args, "broll_dir", None) is not None:
+        cfg.short_broll_dir = str(args.broll_dir)
+    if hasattr(args, "short_title") and getattr(args, "short_title", None) is not None:
+        cfg.short_title_text = str(args.short_title)
+    if hasattr(args, "short_title_font") and getattr(args, "short_title_font", None) is not None:
+        cfg.short_title_font = str(args.short_title_font)
+    if hasattr(args, "short_title_fontsize") and getattr(args, "short_title_fontsize", None) is not None:
+        v = int(args.short_title_fontsize)
+        if v < 24 or v > 120:
+            raise ValueError("--short-title-fontsize deve estar entre 24 e 120.")
+        cfg.short_title_fontsize = v
+    if hasattr(args, "short_bottom_color") and getattr(args, "short_bottom_color", None) is not None:
+        cfg.short_bottom_color = str(args.short_bottom_color)
     # Explicit encoder args override profile.
     if getattr(args, "video_encoder", None):
         cfg.video_encoder = str(args.video_encoder)
@@ -146,6 +181,10 @@ def _config_from_args(args: argparse.Namespace) -> RenderConfig:
         cfg.profile = "custom"
     if hasattr(args, "no_thumbs"):
         cfg.thumbnails_enabled = not bool(args.no_thumbs)
+
+    delete_source = getattr(args, "delete_source", None)
+    if delete_source is not None:
+        cfg.delete_source_after_done = bool(delete_source)
     if hasattr(args, "thumb_candidates"):
         cfg.thumb_candidates = max(1, int(args.thumb_candidates))
     if hasattr(args, "thumb_offset"):
@@ -306,6 +345,23 @@ def cmd_resume(args: argparse.Namespace) -> int:
         cfg.smart_crop_enabled = cfg.short_crop == "smart"
     if getattr(args, "crop_x", None) is not None:
         cfg.short_crop_x = float(args.crop_x)
+    if getattr(args, "short_layout", None):
+        cfg.short_layout = str(args.short_layout)
+    if getattr(args, "short_layout_bottom", None):
+        cfg.short_layout_bottom = str(args.short_layout_bottom)
+    if getattr(args, "broll_dir", None):
+        cfg.short_broll_dir = str(args.broll_dir)
+    if getattr(args, "short_title", None) is not None:
+        cfg.short_title_text = str(args.short_title)
+    if getattr(args, "short_title_font", None):
+        cfg.short_title_font = str(args.short_title_font)
+    if getattr(args, "short_title_fontsize", None) is not None:
+        v = int(args.short_title_fontsize)
+        if v < 24 or v > 120:
+            raise ValueError("--short-title-fontsize deve estar entre 24 e 120.")
+        cfg.short_title_fontsize = v
+    if getattr(args, "short_bottom_color", None):
+        cfg.short_bottom_color = str(args.short_bottom_color)
     if getattr(args, "smart_crop", False):
         cfg.smart_crop_enabled = True
         cfg.short_crop = "smart"

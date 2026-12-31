@@ -129,3 +129,16 @@ def resolve_bgm_dir(value: str | Path | None = None) -> Path:
         return candidate
     # "assets/musicas" e o valor padrao do config; aponta para os dados do usuario.
     return (paths.data_dir / candidate).resolve()
+
+
+def resolve_broll_dir(value: str | Path | None = None) -> Path:
+    """Resolve uma pasta de B-roll relativa dentro da pasta de dados."""
+    paths = get_paths()
+    raw = str(value or "").strip()
+    if not raw:
+        candidate = Path("assets/broll")
+    else:
+        candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    return (paths.data_dir / candidate).resolve()

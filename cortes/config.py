@@ -61,6 +61,17 @@ class RenderConfig:
     subs_font_size: int = 74
     subs_karaoke: bool = True
     subs_preset: str = "clean"  # clean|karaoke|minimal
+    # Limpeza: remove a fonte baixada (pasta source/ do job) apǭs o job concluir com sucesso.
+    # Nunca apaga arquivo local informado pelo usuǭrio (--source-file) fora do output do job.
+    # T53 (1.x) - layout do Short 9:16 (default preserva comportamento atual)
+    short_layout: str = "fill"  # fill|split_top
+    short_layout_bottom: str = "blur"  # blur|broll|title|solid
+    short_broll_dir: str = "assets/broll"
+    short_title_text: str = ""
+    short_title_font: str = "Arial"
+    short_title_fontsize: int = 72
+    short_bottom_color: str = "black"
+    delete_source_after_done: bool = True
 
 
 DEFAULT_RENDER = RenderConfig()
@@ -68,6 +79,8 @@ DEFAULT_RENDER = RenderConfig()
 SUPPORTED_MODES = {"accurate", "fast"}
 SUPPORTED_PROFILES = {"quality", "balanced", "turbo", "custom"}
 SUPPORTED_CROPS = {"center", "left", "right", "custom", "smart"}
+SUPPORTED_SHORT_LAYOUTS = {"fill", "split_top"}
+SUPPORTED_SHORT_LAYOUT_BOTTOMS = {"blur", "broll", "title", "solid"}
 LONG_MIN_WARN_SEC = 20
 LONG_MAX_WARN_SEC = 20 * 60
 SHORT_MIN_WARN_SEC = 10

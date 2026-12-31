@@ -7,20 +7,28 @@ from typing import Any
 
 from ..config import LONG_MAX_WARN_SEC, LONG_MIN_WARN_SEC, SHORT_MAX_WARN_SEC, SHORT_MIN_WARN_SEC, RenderConfig
 from ..download.ytdlp import download_source, get_video_info
-from ..media.ffmpeg import build_cut_command, build_subtitle_burn_command, run_ffmpeg
+from ..media.ffmpeg import (
+    build_cut_command,
+    build_subtitle_burn_command,
+    escape_drawtext_textfile_text,
+    normalize_short_title,
+    run_ffmpeg,
+    validate_short_bottom_color,
+)
 from ..media.probe import probe_media
 from ..media.thumbnails import prepare_thumbnail
 from ..media.bgm import pick_track
 from ..media.speaker_crop import plan_smart_crop
-from ..media.subtitles import generate_subtitles_for_clip
+from ..media.subtitles import effective_subs_margin_v, generate_subtitles_for_clip
 from ..models import Clip, VideoJob
 from ..outputs.layout import VideoLayout, make_video_root
+from ..paths import get_paths, resolve_broll_dir
 from ..outputs.metadata import clip_metadata_dict, now_iso, write_clip_metadata, write_summary_csv
 from ..parsing.gemini_parser import parse_gemini_text
 from ..parsing.timeparse import format_ts
 from ..utils.deps import check_all, missing_required
 from ..utils.engines import ffmpeg_exe, ffprobe_exe
-from ..utils.fs import ensure_dir, file_size, has_disk_space, path_copy2, path_exists, path_replace, path_unlink, read_text, slugify, write_json_atomic, write_text_atomic
+from ..utils.fs import ensure_dir, file_size, has_disk_space, path_copy2, path_exists, path_is_dir, path_replace, path_rmtree, path_unlink, read_text, slugify, write_json_atomic, write_text_atomic
 from ..utils.log import get_logger, setup_logging
 from ..utils.subprocessx import is_cancelled, run_cmd
 from .checkpoint import init_manifest, load_manifest
@@ -106,6 +114,73 @@ def _validate_clip_bounds(clip: Clip, duration_sec: float, warnings: list[str]) 
         if dur > SHORT_MAX_WARN_SEC:
             warnings.append(f"{clip.id}: short muito longo ({dur:.1f}s)")
     return clip
+
+
+def _is_under_dir(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except Exception:
+        return False
+
+
+def _source_cleanup_reason(*, job: VideoJob, config: RenderConfig, source_path: Path | None, layout: VideoLayout, cancelled: bool, failed: int, dry_run: bool) -> str | None:
+    """Retorna motivo para N?O apagar a fonte; None significa que pode apagar."""
+    if not config.delete_source_after_done:
+        return "disabled"
+    if dry_run:
+        return "dry_run"
+    if cancelled:
+        return "cancelled"
+    if failed > 0:
+        return "has_failures"
+    if job.source_file:
+        return "user_source_file"
+    if source_path is None:
+        return "no_source"
+    if not _is_under_dir(source_path, layout.source_dir):
+        return "outside_job_source_dir"
+    if not path_exists(source_path):
+        return "already_missing"
+    return None
+
+
+def _delete_downloaded_source(source_path: Path, layout: VideoLayout, logger) -> dict[str, Any]:
+    """Apaga apenas arquivos dentro de layout.source_dir. Retorna status."""
+    result: dict[str, Any] = {"deleted": False, "path": str(source_path), "files": [], "error": ""}
+    source_dir = layout.source_dir.resolve()
+    if not _is_under_dir(source_path, source_dir):
+        result["error"] = "source fora de source_dir (prote??o de seguran?a)"
+        return result
+    targets: list[Path] = []
+    if path_exists(source_dir) and path_is_dir(source_dir):
+        for item in sorted(source_dir.iterdir()):
+            # Apenas arquivos diretamente dentro de source_dir (nunca sobe para pais).
+            try:
+                resolved = item.resolve()
+            except Exception:
+                resolved = item
+            if _is_under_dir(resolved, source_dir) and item.is_file():
+                targets.append(item)
+    # Fallback: tenta apagar o pr?prio source_path se ele estiver no source_dir.
+    if not targets and path_exists(source_path) and _is_under_dir(source_path, source_dir):
+        targets = [source_path]
+    for item in targets:
+        try:
+            path_unlink(item, missing_ok=True)
+            result["files"].append(str(item))
+        except Exception as e:
+            result["error"] = f"falha ao apagar {item}: {e}"
+            logger.warning("Falha ao apagar fonte baixada %s: %s", item, e)
+            return result
+    # Remove source_dir se ficou vazio (n?o falha o job se n?o conseguir).
+    try:
+        if path_exists(source_dir) and path_is_dir(source_dir) and not any(source_dir.iterdir()):
+            source_dir.rmdir()
+    except Exception:
+        pass
+    result["deleted"] = True
+    return result
 
 
 def _ensure_source(job: VideoJob, layout: VideoLayout, logger) -> tuple[Path, dict[str, Any]]:
@@ -305,26 +380,80 @@ def run_job(
 
     # Resolve source and duration for validation/render
     source_path: Path | None = None
+    source_was_downloaded = False
     duration_sec = float(meta.get("duration_sec") or 0.0)
 
+    # Detecta se algum clipe realmente precisa do source (render). Se todos j?
+    # est?o conclu?dos/pulados e n?o h? --force/--retry-failed pendente, evitamos
+    # baixar/abrir a fonte ? permite retomar job j? completo mesmo ap?s limpeza
+    # autom?tica da fonte baixada.
+    def _needs_source_for_selected() -> bool:
+        for clip in clips:
+            if clip.status == "skipped":
+                continue
+            prev = manifest.data.get("clips", {}).get(clip.id, {})
+            prev_status = prev.get("status")
+            prev_output = Path(prev.get("output_path", "")) if prev.get("output_path") else None
+            done_ok = (not force and prev_status == "done" and prev_output and path_exists(prev_output) and file_size(prev_output) > 0)
+            if done_ok:
+                continue
+            # Qualquer clipe não concluído (pending/failed/cancelled/running/stale/done-sem-arquivo)
+            # precisa da fonte para renderizar. Deve ser consistente com a decisão real do loop abaixo
+            # (que só pula skipped e done_ok), inclusive em modo retry_failed.
+            return True
+        return False
+
     if not dry_run:
-        if not has_disk_space(layout.root):
-            logger.warning("Pouco espaÃ§o livre em disco no destino: %s", layout.root)
-        _emit_progress(phase='downloading', current_clip='')
-        source_path, _source_info = _ensure_source(job, layout, logger)
-        _emit_progress(phase='preparing')
-        probe = probe_media(source_path)
-        if probe.duration_sec > 0:
-            duration_sec = probe.duration_sec
-        meta["duration_sec"] = duration_sec
-        meta["source_path"] = str(source_path)
-        meta["source_width"] = probe.width
-        meta["source_height"] = probe.height
-        meta["source_fps"] = probe.fps
-        meta["has_audio"] = probe.has_audio
-        manifest.data["video"] = meta
-        manifest.data["updated_at"] = now_iso()
-        manifest.save()
+        needs_source = _needs_source_for_selected()
+        if not needs_source:
+            logger.info("Nenhum clipe pendente de render; fonte n?o ser? baixada/aberta.")
+            duration_sec = float(meta.get("duration_sec") or manifest.data.get("video", {}).get("duration_sec") or 0.0)
+            # Registra fonte baixada ainda existente (para limpeza final, se aplic?vel).
+            existing = sorted([p for p in layout.source_dir.glob("*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}])
+            if existing and not job.source_file:
+                source_path = existing[0]
+                source_was_downloaded = True
+            _emit_progress(phase='preparing')
+        else:
+            # Se a fonte baixada foi apagada por limpeza autom?tica e o job ainda
+            # precisa dela: com URL dispon?vel, baixa novamente (o run foi pedido explicitamente);
+            # sem URL/source local, falha com erro claro.
+            if (not job.source_file) and bool(manifest.data.get("source_deleted")) and not any(layout.source_dir.glob("*")):
+                if job.url:
+                    logger.warning(
+                        "Fonte baixada anteriormente foi apagada (limpeza autom?tica); ser? baixada novamente porque h? clipes pendentes."
+                    )
+                    manifest.data.pop("source_deleted", None)
+                    manifest.data.pop("source_deleted_at", None)
+                    manifest.data.pop("source_deleted_files", None)
+                    manifest.data.pop("source_delete_error", None)
+                    manifest.data.pop("source_cleanup", None)
+                    manifest.data["updated_at"] = now_iso()
+                    manifest.save()
+                else:
+                    raise JobError(
+                        "A fonte baixada deste job foi apagada ap?s a conclus?o anterior (limpeza autom?tica). "
+                        "Ainda h? clipes pendentes para renderizar, ent?o a fonte ? necess?ria. "
+                        "Reinicie o job informando a URL para baixar novamente, ou use --no-delete-source para manter a fonte em novos jobs."
+                    )
+            if not has_disk_space(layout.root):
+                logger.warning("Pouco espa?o livre em disco no destino: %s", layout.root)
+            _emit_progress(phase='downloading', current_clip='')
+            source_path, _source_info = _ensure_source(job, layout, logger)
+            source_was_downloaded = not bool(job.source_file)
+            _emit_progress(phase='preparing')
+            probe = probe_media(source_path)
+            if probe.duration_sec > 0:
+                duration_sec = probe.duration_sec
+            meta["duration_sec"] = duration_sec
+            meta["source_path"] = str(source_path)
+            meta["source_width"] = probe.width
+            meta["source_height"] = probe.height
+            meta["source_fps"] = probe.fps
+            meta["has_audio"] = probe.has_audio
+            manifest.data["video"] = meta
+            manifest.data["updated_at"] = now_iso()
+            manifest.save()
 
     # Validate clips against duration
     warnings: list[str] = []
@@ -367,7 +496,8 @@ def run_job(
             "dry_run": True,
         }
 
-    assert source_path is not None
+    # source_path pode ser None quando nada precisa ser renderizado (job j? completo).
+    # Nesse caso o loop abaixo s? far? backfill/skip e n?o renderiza.
     summary_rows: list[dict[str, Any]] = []
     processed = 0
     skipped = 0
@@ -454,6 +584,12 @@ def run_job(
             continue
 
         # compute padded range
+        if source_path is None:
+            raise JobError(
+                f"Fonte do v?deo indispon?vel para renderizar {clip.id}. "
+                "Se a fonte baixada foi apagada por limpeza autom?tica, reinicie o job com a URL para baixar novamente "
+                "(ou use --no-delete-source em novos jobs)."
+            )
         _emit_progress(phase="rendering", total=total_clips, processed=processed, skipped=skipped, failed=failed, current_clip=clip.id, eta_sec=_eta_sec_remaining())
         clip_started_perf = time.time()
         padded_start = max(0.0, clip.start_sec - config.margin_before)
@@ -509,6 +645,67 @@ def run_job(
                         v1_meta["bgm"] = {"path": "", "note": "nenhuma mÃºsica encontrada"}
                         logger.warning("BGM habilitada, mas nenhuma mÃºsica encontrada em %s", config.bgm_dir)
 
+            # Layout split (T53): prepara b-roll/titulo e margem de legenda efetiva.
+            broll_path: Path | None = None
+            title_textfile: Path | None = None
+            broll_seed = f"{meta.get('video_id','')}-{clip.id}-broll"
+            layout_mode = str(getattr(config, 'short_layout', 'fill') or 'fill').strip().lower()
+            layout_bottom = str(getattr(config, 'short_layout_bottom', 'blur') or 'blur').strip().lower()
+            if layout_mode not in {"fill", "split_top"}:
+                raise JobError(f"short_layout invalido: {layout_mode!r}. Use fill ou split_top.")
+            if layout_bottom not in {"blur", "broll", "title", "solid"}:
+                raise JobError(f"short_layout_bottom invalido: {layout_bottom!r}. Use blur, broll, title ou solid.")
+            # valida cor cedo (solid/title usam fundo)
+            if layout_mode == "split_top" and layout_bottom in {"solid", "title"}:
+                try:
+                    validate_short_bottom_color(str(getattr(config, 'short_bottom_color', 'black') or 'black'))
+                except ValueError as e:
+                    raise JobError(str(e)) from e
+            layout_title_text = ""
+            subs_margin_v_effective = None
+            subs_margin_clamped = False
+            if clip.category == "short":
+                v1_meta["layout"] = {
+                    "mode": layout_mode,
+                    "bottom": layout_bottom,
+                    "top_area": {"w": int(config.short_width), "h": int(config.short_height) // 2, "x": 0, "y": 0},
+                    "bottom_area": {"w": int(config.short_width), "h": int(config.short_height) - int(config.short_height) // 2, "x": 0, "y": int(config.short_height) // 2},
+                }
+                if layout_mode == "split_top":
+                    if layout_bottom == "broll":
+                        bdir = resolve_broll_dir(getattr(config, 'short_broll_dir', 'assets/broll'))
+                        exts = {'.mp4', '.mov', '.mkv', '.webm', '.m4v'}
+                        candidates = []
+                        if path_exists(bdir) and path_is_dir(bdir):
+                            candidates = sorted([p for p in bdir.iterdir() if p.is_file() and p.suffix.lower() in exts])
+                        if not candidates:
+                            raise JobError(
+                                f"B-roll nao encontrado em {bdir}. Coloque um video (.mp4/.mov/.mkv/.webm/.m4v) na pasta ou use --short-layout-bottom blur/title/solid."
+                            )
+                        import hashlib as _hashlib
+                        _idx = int(_hashlib.sha256(broll_seed.encode('utf-8')).hexdigest(), 16) % len(candidates)
+                        broll_path = candidates[_idx]
+                        v1_meta["layout"]["broll_path"] = str(broll_path)
+                        v1_meta["layout"]["broll_seed"] = broll_seed
+                        logger.info("B-roll selecionado para %s: %s (seed=%s)", clip.id, broll_path.name, broll_seed)
+                    elif layout_bottom == "title":
+                        raw_title = str(getattr(config, 'short_title_text', '') or '').strip() or clip.title or str(meta.get('title') or '') or 'Corte'
+                        layout_title_text = normalize_short_title(raw_title, max_len=120) or 'Corte'
+                        title_textfile = clip_dir / f".title_{clip.id}.txt"
+                        # Escapa %/\ para drawtext (textfile ainda interpreta expansões).
+                        write_text_atomic(title_textfile, escape_drawtext_textfile_text(layout_title_text) + "\n")
+                        v1_meta["layout"]["title_text"] = layout_title_text
+                if config.subs_enabled:
+                    mv, clamped = effective_subs_margin_v(config, layout=layout_mode, height=int(config.short_height))
+                    subs_margin_v_effective = mv
+                    subs_margin_clamped = clamped
+                    v1_meta["layout"]["subs_margin_v_effective"] = mv
+                    if clamped:
+                        logger.warning("MarginV de legenda clampado para %s no layout %s (valor efetivo=%s).", clip.id, layout_mode, mv)
+            else:
+                # long: registra modo fill por consistencia (nao usado no render)
+                v1_meta["layout"] = {"mode": "fill"}
+
             # Subtitles (P0.2): prepare ASS before the main render so we can burn in a single encode.
             ass_path: Path | None = None
             subs_fallback_second_pass = False
@@ -552,7 +749,10 @@ def run_job(
                                 subs_fallback_second_pass = True
 
                         if transcribe_source is not None:
-                            subs = generate_subtitles_for_clip(transcribe_source, clip_dir, config)
+                            try:
+                                subs = generate_subtitles_for_clip(transcribe_source, clip_dir, config, margin_v=subs_margin_v_effective)
+                            except TypeError:
+                                subs = generate_subtitles_for_clip(transcribe_source, clip_dir, config)
                             v1_meta["subtitles"] = subs
                             candidate = Path(subs["ass_path"]) if subs.get("ass_path") else None
                             if candidate and path_exists(candidate) and file_size(candidate) > 0 and int(subs.get("words_count", 0)) > 0:
@@ -589,6 +789,8 @@ def run_job(
                 crop_y_expr=crop_y_expr,
                 bgm_path=bgm_path,
                 subtitles_ass_path=ass_path,
+                broll_path=broll_path,
+                title_textfile=title_textfile,
             )
             logger.debug("FFmpeg cmd: %s", " ".join(cmd_spec.cmd))
             res = run_ffmpeg(cmd_spec.cmd, timeout=3600)
@@ -618,7 +820,10 @@ def run_job(
             # Fallback: only when audio extraction failed and there was no cache.
             if subs_fallback_second_pass and config.subs_enabled and clip.category == "short":
                 try:
-                    subs = generate_subtitles_for_clip(tmp_file, clip_dir, config)
+                    try:
+                        subs = generate_subtitles_for_clip(tmp_file, clip_dir, config, margin_v=subs_margin_v_effective)
+                    except TypeError:
+                        subs = generate_subtitles_for_clip(tmp_file, clip_dir, config)
                     v1_meta["subtitles"] = subs
                     candidate = Path(subs["ass_path"]) if subs.get("ass_path") else None
                     if candidate and path_exists(candidate) and file_size(candidate) > 0 and int(subs.get("words_count", 0)) > 0:
@@ -653,6 +858,11 @@ def run_job(
             path_replace(tmp_file, out_file)
             clip.status = "done"
             clip.output_path = str(out_file)
+            if title_textfile and path_exists(title_textfile):
+                try:
+                    path_unlink(title_textfile, missing_ok=True)
+                except OSError:
+                    pass
 
             resolution = f"{config.short_width}x{config.short_height}" if clip.category == "short" else "original"
             crop = config.short_crop if clip.category == "short" else "none"
@@ -708,6 +918,11 @@ def run_job(
         except Exception as e:  # noqa: BLE001
             err = str(e)
             logger.exception("Falha no clipe %s: %s", clip.id, err)
+            if title_textfile and path_exists(title_textfile):
+                try:
+                    path_unlink(title_textfile, missing_ok=True)
+                except OSError:
+                    pass
             if path_exists(tmp_file):
                 try:
                     path_unlink(tmp_file, missing_ok=True)
@@ -738,6 +953,63 @@ def run_job(
     manifest.save()
 
     cancelled = is_cancelled()
+
+    # Limpeza da fonte baixada: s? ap?s conclus?o bem-sucedida, nunca em dry-run,
+    # nunca em cancelamento/falha (resume pode precisar) e NUNCA para source_file
+    # local externo informado pelo usu?rio.
+    source_cleanup: dict[str, Any] = {
+        "enabled": bool(config.delete_source_after_done),
+        "deleted": False,
+        "reason": "",
+        "path": "",
+        "files": [],
+        "error": "",
+    }
+    cleanup_source_path = source_path
+    if cleanup_source_path is None and (not job.source_file):
+        existing_sources = sorted([p for p in layout.source_dir.glob("*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}])
+        if existing_sources:
+            cleanup_source_path = existing_sources[0]
+    reason = _source_cleanup_reason(
+        job=job,
+        config=config,
+        source_path=cleanup_source_path,
+        layout=layout,
+        cancelled=cancelled,
+        failed=failed,
+        dry_run=False,
+    )
+    if reason is None and len(clips) == 0:
+        reason = "no_clips_selected"
+    if reason is None and cleanup_source_path is not None:
+        del_res = _delete_downloaded_source(cleanup_source_path, layout, logger)
+        source_cleanup.update(del_res)
+        source_cleanup["reason"] = "deleted_after_success" if del_res.get("deleted") else "delete_failed"
+        if del_res.get("deleted"):
+            logger.info("Fonte baixada apagada ap?s conclus?o do job: %s", cleanup_source_path)
+            manifest.data["source_deleted"] = True
+            manifest.data["source_deleted_at"] = now_iso()
+            manifest.data["source_deleted_files"] = del_res.get("files", [])
+        else:
+            logger.warning("N?o foi poss?vel apagar a fonte baixada (%s): %s", cleanup_source_path, del_res.get("error"))
+            manifest.data["source_delete_error"] = str(del_res.get("error") or "")
+    else:
+        source_cleanup["reason"] = reason or "unknown"
+        if cleanup_source_path is not None:
+            source_cleanup["path"] = str(cleanup_source_path)
+        if reason == "user_source_file":
+            logger.info("Fonte local do usu?rio preservada (n?o ? apagada pelo CortesTURBO): %s", job.source_file)
+        elif reason == "has_failures":
+            logger.info("Fonte mantida porque houve falhas (permite retomar/reprocessar).")
+        elif reason == "cancelled":
+            logger.info("Fonte mantida porque o job foi cancelado (permite retomar).")
+        elif reason == "disabled":
+            logger.info("Limpeza da fonte desativada por configura??o (--no-delete-source).")
+
+    manifest.data["source_cleanup"] = source_cleanup
+    manifest.data["updated_at"] = now_iso()
+    manifest.save()
+
     if cancelled:
         logger.warning("Job cancelado pelo usuario. processados=%d pulados=%d falhos=%d", processed, skipped, failed)
     else:
@@ -765,5 +1037,6 @@ def run_job(
         "elapsed_sec": final_elapsed,
         "eta_sec": 0.0,
         "current_clip": "",
+        "source_cleanup": source_cleanup,
     }
 

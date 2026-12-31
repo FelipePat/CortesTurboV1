@@ -151,7 +151,14 @@
       margin_before: Number($('margin-before').value), margin_after: Number($('margin-after').value),
       mode: $('mode').value, short_crop: $('crop').value, crop_x: Number($('crop-x').value),
       smart_crop: $('smart-crop').checked, bgm: $('bgm').value === 'file' ? $('bgm-file').value.trim() : $('bgm').value,
-      subs: $('subs').checked, subs_model: $('subs-model').value
+      subs: $('subs').checked, subs_model: $('subs-model').value,
+      delete_source: $('delete-source') ? $('delete-source').checked : true,
+      short_layout: ($('short-layout') && $('short-layout').value) || 'fill',
+      short_layout_bottom: ($('short-layout-bottom') && $('short-layout-bottom').value) || 'blur',
+      broll_dir: ($('broll-dir') && $('broll-dir').value.trim()) || 'assets/broll',
+      short_title: ($('short-title') && $('short-title').value) || '',
+      short_title_fontsize: Number(($('short-title-fontsize') && $('short-title-fontsize').value) || 72),
+      short_bottom_color: ($('short-bottom-color') && $('short-bottom-color').value.trim()) || 'black'
     };
   }
   function time(seconds) {
@@ -705,6 +712,21 @@
 
   $('check').addEventListener('click', () => check());
   $('crop').addEventListener('change', () => { $('crop-x').disabled = $('crop').value !== 'custom'; });
+  function syncShortLayoutUi() {
+    const layout = $('short-layout') ? $('short-layout').value : 'fill';
+    const bottom = $('short-layout-bottom') ? $('short-layout-bottom').value : 'blur';
+    const split = layout === 'split_top';
+    if ($('short-layout-bottom')) $('short-layout-bottom').disabled = !split;
+    const showBroll = split && bottom === 'broll';
+    const showTitle = split && bottom === 'title';
+    const showColor = split && (bottom === 'solid' || bottom === 'title');
+    if ($('broll-dir-wrap')) $('broll-dir-wrap').hidden = !showBroll;
+    if ($('short-title-wrap')) $('short-title-wrap').hidden = !showTitle;
+    if ($('short-bottom-color-wrap')) $('short-bottom-color-wrap').hidden = !showColor;
+  }
+  if ($('short-layout')) $('short-layout').addEventListener('change', syncShortLayoutUi);
+  if ($('short-layout-bottom')) $('short-layout-bottom').addEventListener('change', syncShortLayoutUi);
+  syncShortLayoutUi();
   $('bgm').addEventListener('change', () => { $('bgm-file').disabled = $('bgm').value !== 'file'; $('bgm-file').required = $('bgm').value === 'file'; });
   $('subs').addEventListener('change', () => { $('subs-model').disabled = !$('subs').checked; });
   ['resume', 'thumbs'].forEach((kind) => $(kind).addEventListener('click', async () => {
@@ -725,7 +747,7 @@
     finally { lock(false); }
   }));
   const dialog = document.createElement('dialog'); dialog.id = 'prompt-dialog';
-  const label = document.createElement('label'); label.htmlFor = 'prompt-text'; label.textContent = 'Prompt da thumbnail — selecione e copie';
+  const label = document.createElement('label'); label.htmlFor = 'prompt-text'; label.textContent = 'Prompt da thumbnail - selecione e copie';
   const text = document.createElement('textarea'); text.id = 'prompt-text'; text.readOnly = true; text.rows = 10;
   dialog.append(label, text, button('Fechar', () => dialog.close())); document.body.append(dialog);
   function geminiPromptTemplate() {
@@ -801,7 +823,7 @@ Contexto: descrição do corte em 2 a 4 frases`;
     } catch (_) {
       $('gemini').focus();
       $('gemini').select();
-      notice('Prompt pronto (n?o deu para copiar automaticamente). Selecione e copie manualmente.', 'error');
+      notice('Prompt pronto (não deu para copiar automaticamente). Selecione e copie manualmente.', 'error');
     }
   }
 

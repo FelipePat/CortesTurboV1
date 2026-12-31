@@ -45,6 +45,11 @@
             <div><label for="margin-after">Margem depois <span class="unit">(s)</span></label><input id="margin-after" type="number" min="0" step="0.1" value="2.5" required></div>
             <div><label for="crop">Crop do Short</label><select id="crop"><option value="center">center — centro</option><option value="left">left — esquerda</option><option value="right">right — direita</option><option value="custom">custom — personalizado</option><option value="smart">smart — inteligente</option></select></div>
             <div><label for="crop-x">Posição X <span class="unit">(custom)</span></label><input id="crop-x" type="number" min="0" step="1" value="0" disabled></div>
+            <div><label for="short-layout">Layout do Short</label><select id="short-layout"><option value="fill">fill - tela cheia (padrao)</option><option value="split_top">split_top - video em cima / conteudo embaixo</option></select></div>
+            <div><label for="short-layout-bottom">Conteudo inferior</label><select id="short-layout-bottom" disabled><option value="blur">blur - borrado (recomendado)</option><option value="broll">broll - video da pasta</option><option value="title">title - titulo</option><option value="solid">solid - cor solida</option></select></div>
+            <div id="broll-dir-wrap" hidden><label for="broll-dir">Pasta de b-roll</label><input id="broll-dir" type="text" value="assets/broll" placeholder="assets/broll"></div>
+            <div id="short-title-wrap" hidden><label for="short-title">Titulo inferior</label><input id="short-title" type="text" placeholder="Usa o titulo do corte"></div>
+            <div id="short-bottom-color-wrap" hidden><label for="short-bottom-color">Cor inferior</label><input id="short-bottom-color" type="text" value="black" placeholder="black ou #RRGGBB"></div>
           </div>
           <div class="options-divider"></div>
           <div class="options-grid extras">
@@ -52,6 +57,7 @@
             <div><label for="bgm-file">Arquivo em assets/musicas/</label><input id="bgm-file" type="text" placeholder="musica.mp3" disabled></div>
             <label class="check-control"><input id="smart-crop" type="checkbox"> Smart crop</label>
             <label class="check-control"><input id="subs" type="checkbox"> Legendas karaokê</label>
+            <label class="check-control" title="Ap?s concluir os cortes com sucesso, apaga o v?deo bruto baixado em output/<job>/source/. N?o apaga arquivo local informado manualmente."><input id="delete-source" type="checkbox" checked> Excluir fonte baixada ap?s concluir (economiza espa?o)</label>
             <div><label for="subs-model">Modelo de legenda</label><select id="subs-model" disabled><option value="auto">auto — automático</option><option value="small">small</option><option value="medium">medium</option></select></div>
             <p class="hint model-hint">Processamento no seu PC.<br>Nenhuma chave de API.</p>
           </div>
