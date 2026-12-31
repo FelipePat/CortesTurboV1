@@ -190,3 +190,44 @@ def test_launcher_update_helpers(tmp_path: Path, monkeypatch, serve_dir) -> None
     }
     with pytest.raises(UpdateError):
         download_launcher_update(bad, paths, allowed_hosts={"127.0.0.1","localhost"}, require_https=False)
+
+def test_fetch_update_manifest_rejects_http_non_loopback_and_unknown_host(tmp_path: Path, serve_dir) -> None:
+    from launcher.updater import fetch_update_manifest
+    # host desconhecido
+    with pytest.raises(UpdateError):
+        fetch_update_manifest("https://evil.example/update.json", allowed_hosts=LOCAL, timeout=1)
+
+    # http em host n�o-loopback (mesmo se no allowlist) deve falhar
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "update.json").write_text("{}", encoding="utf-8")
+    base, _ = serve_dir(remote)  # http://127.0.0.1:...
+    # loopback � permitido pelo c�digo (exce��o expl�cita) - deve falhar por conte�do, n�o por esquema/host
+    with pytest.raises(UpdateError):
+        # manifesto vazio/invalid -> ManifestError -> UpdateError, mas passou da valida��o de URL
+        fetch_update_manifest(base + "/update.json", allowed_hosts=LOCAL, timeout=2)
+
+
+def test_validate_manifest_rejects_asset_with_unknown_host_or_http() -> None:
+    from launcher.updater import validate_manifest
+    base_manifest = {
+        "schema": 1,
+        "version": "0.6.0",
+        "min_launcher": "0.6.0",
+        "app": {"url": "https://github.com/FelipePat/CortesTURBO/releases/download/v0.6.0/app.zip", "sha256": "a" * 64, "size": 1},
+    }
+    # host desconhecido
+    bad = {**base_manifest, "app": {**base_manifest["app"], "url": "https://evil.example/app.zip"}}
+    with pytest.raises(Exception):
+        validate_manifest(bad)
+    # http n�o-loopback
+    bad2 = {**base_manifest, "app": {**base_manifest["app"], "url": "http://github.com/FelipePat/CortesTURBO/releases/download/v0.6.0/app.zip"}}
+    with pytest.raises(Exception):
+        validate_manifest(bad2)
+
+
+def test_download_launcher_update_rejects_missing_launcher_spec(tmp_path: Path, monkeypatch) -> None:
+    paths = _make_paths(tmp_path, monkeypatch)
+    manifest = {"schema": 1, "version": "0.7.0", "min_launcher": "0.6.0", "app": {"url": "https://github.com/x/y/releases/download/v0.7.0/app.zip", "sha256": "a" * 64}}
+    with pytest.raises(UpdateError):
+        download_launcher_update(manifest, paths, allowed_hosts=LOCAL, require_https=False)

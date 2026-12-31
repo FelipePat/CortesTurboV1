@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import sys
 import threading
@@ -13,6 +14,32 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+def _heavy_tests_enabled() -> bool:
+    value = (os.environ.get("CORTES_HEAVY_TESTS") or "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
+def _heavy_explicitly_selected(config: pytest.Config) -> bool:
+    markexpr = (getattr(config.option, "markexpr", "") or "").lower()
+    # Habilita quando o usuário selecionou explicitamente o marker.
+    return "heavy" in markexpr or "online" in markexpr
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if _heavy_tests_enabled() or _heavy_explicitly_selected(config):
+        return
+    skip_heavy = pytest.mark.skip(
+        reason=(
+            "teste heavy/online desabilitado por padrão; "
+            "habilite com CORTES_HEAVY_TESTS=1 (ou selecione -m heavy/online explicitamente)."
+        )
+    )
+    for item in items:
+        keywords = item.keywords
+        if "heavy" in keywords or "online" in keywords:
+            item.add_marker(skip_heavy)
 
 
 class _StaticRangeHandler(BaseHTTPRequestHandler):

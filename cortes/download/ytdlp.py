@@ -28,7 +28,9 @@ def _yt_dlp_base_cmd() -> list[str]:
 def _js_runtime_args() -> tuple[list[str], list[str]]:
     runtime = detect_js_runtime()
     if runtime:
-        return ["--js-runtimes", runtime], []
+        # --remote-components ejs:github habilita o solver EJS exigido pelo YouTube
+        # em versões recentes do yt-dlp (evita HTTP 403 por challenge JS não resolvido).
+        return ["--js-runtimes", runtime, "--remote-components", "ejs:github"], []
     return [], [
         "Runtime JS para YouTube não detectado (node/deno/bun). "
         "O yt-dlp pode falhar em alguns vídeos; instale Node.js ou Deno."

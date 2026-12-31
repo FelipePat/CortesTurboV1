@@ -231,3 +231,131 @@ def test_ensure_whisper_model_and_build_server_env(tmp_path: Path, monkeypatch) 
     path_parts = env["PATH"].split(os.pathsep)
     assert str(locations.ffmpeg.parent) in path_parts[:2]
     assert path_parts[-1] == "/caminho/antigo"
+
+def test_find_file_is_deterministic_picks_shallowest_then_shortest(tmp_path: Path) -> None:
+    from launcher.engines import _find_file
+    root = tmp_path / "root"
+    # candidatos em profundidades/nomes diferentes
+    (root / "deep" / "nested" / "bin").mkdir(parents=True)
+    (root / "bin").mkdir(parents=True)
+    deep = root / "deep" / "nested" / "bin" / "tool.exe"
+    shallow = root / "bin" / "tool.exe"
+    deep.write_bytes(b"deep")
+    shallow.write_bytes(b"shallow")
+
+    # deve escolher o mais raso (menos partes relativas)
+    assert _find_file(root, "tool.exe") == shallow
+
+    # empate em profundidade: menor caminho string
+    root2 = tmp_path / "root2"
+    (root2 / "b-dir").mkdir(parents=True)
+    (root2 / "a-dir").mkdir(parents=True)
+    b = root2 / "b-dir" / "tool.exe"
+    a = root2 / "a-dir" / "tool.exe"
+    b.write_bytes(b"b")
+    a.write_bytes(b"a")
+    picked = _find_file(root2, "tool.exe")
+    assert picked == a
+    # determinismo: chamadas repetidas retornam o mesmo
+    assert _find_file(root2, "tool.exe") == picked
+    assert _find_file(tmp_path / "missing", "tool.exe") is None
+
+
+def test_runtime_ready_marker_sha_mismatch_forces_reinstall(tmp_path: Path, monkeypatch, serve_dir) -> None:
+    # monta runtime v1 instalado
+    paths = _make_paths(tmp_path, monkeypatch)
+    state = LauncherState.load(paths.state_file)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    base, httpd = serve_dir(remote)
+
+    calls: list[tuple[list[str], dict]] = []
+    def fake_run(cmd, **kwargs):
+        calls.append((list(cmd), kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout="Python 3.12.16\\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    engine = EngineManager(paths, state, logger=logging.getLogger("test.engines"))
+    suffix = ".exe" if os.name == "nt" else ""
+
+    def make_runtime_zip(name: str, version: str) -> Path:
+        p = remote / name
+        with zipfile.ZipFile(p, "w") as zf:
+            zf.writestr(f"python/python{suffix}", f"python-{version}".encode())
+        return p
+
+    zip1 = make_runtime_zip("rt1.zip", "1")
+    spec1 = {"id": "rt-one", **_asset(base, zip1.name, zip1)}
+    p1 = engine.ensure_runtime(spec1)
+    assert p1.is_file()
+
+    # corrompe marker (.ready) para sha errado -> current_runtime_python deve recusar
+    marker = paths.runtime_root / "rt-one" / ".ready"
+    marker.write_text("b" * 64 + "\\n", encoding="utf-8")
+    assert engine.current_runtime_python() is None
+
+    # ensure_runtime deve reinstalar porque marker nao confere (download pode vir de cache local)
+    calls_before = len(calls)
+    p2 = engine.ensure_runtime(spec1)
+    assert p2.is_file()
+    assert marker.read_text(encoding="utf-8").strip() == spec1["sha256"]
+    # reinstalou (revalidou runtime via subprocess), mesmo com download em cache
+    assert len(calls) > calls_before
+
+
+def test_ffmpeg_missing_ready_marker_forces_reinstall(tmp_path: Path, monkeypatch, serve_dir) -> None:
+    paths = _make_paths(tmp_path, monkeypatch)
+    state = LauncherState.load(paths.state_file)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    base, httpd = serve_dir(remote)
+    engine = EngineManager(paths, state, logger=logging.getLogger("test.engines"))
+    suffix = ".exe" if os.name == "nt" else ""
+
+    def make_ffmpeg_zip(name: str, version: str) -> Path:
+        p = remote / name
+        with zipfile.ZipFile(p, "w") as zf:
+            inner = f"ffmpeg-{version}/bin"
+            zf.writestr(f"{inner}/ffmpeg{suffix}", f"ffmpeg-{version}".encode())
+            zf.writestr(f"{inner}/ffprobe{suffix}", f"ffprobe-{version}".encode())
+        return p
+
+    zip1 = make_ffmpeg_zip("ffmpeg-9.1.zip", "9.1")
+    spec1 = {"version": "9.1", **_asset(base, zip1.name, zip1)}
+    ff1, _ = engine.ensure_ffmpeg(spec1)
+    assert ff1.is_file()
+
+    # remove marker: current_ffmpeg deve recusar e ensure deve reinstalar
+    marker = paths.engines_root / "ffmpeg" / "9.1" / ".ready"
+    marker.unlink()
+    assert engine.current_ffmpeg() is None
+
+    ff2, _ = engine.ensure_ffmpeg(spec1)
+    assert ff2.is_file()
+    assert marker.read_text(encoding="utf-8").strip() == spec1["sha256"]
+
+
+def test_ffmpeg_ready_sha_written_but_not_revalidated_when_state_matches(tmp_path: Path, monkeypatch, serve_dir) -> None:
+    # Documenta comportamento atual: current_ffmpeg() só checa existência do .ready + versão no state.
+    # Revalidação de SHA/tamanho do .ready (CA10/T30) ainda não aplicada para ffmpeg/yt-dlp.
+    paths = _make_paths(tmp_path, monkeypatch)
+    state = LauncherState.load(paths.state_file)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    base, _httpd = serve_dir(remote)
+    engine = EngineManager(paths, state, logger=logging.getLogger("test.engines"))
+    suffix = ".exe" if os.name == "nt" else ""
+
+    p = remote / "ffmpeg-9.1.zip"
+    with zipfile.ZipFile(p, "w") as zf:
+        inner = "ffmpeg-9.1/bin"
+        zf.writestr(f"{inner}/ffmpeg{suffix}", b"ffmpeg-9.1")
+        zf.writestr(f"{inner}/ffprobe{suffix}", b"ffprobe-9.1")
+    spec = {"version": "9.1", **_asset(base, p.name, p)}
+    engine.ensure_ffmpeg(spec)
+    marker = paths.engines_root / "ffmpeg" / "9.1" / ".ready"
+    marker.write_text("corrompido\n", encoding="utf-8")
+    # comportamento atual: retorna binário mesmo com marker corrompido (state ainda aponta versão)
+    found = engine.current_ffmpeg()
+    assert found is not None
+    assert found[0].is_file()

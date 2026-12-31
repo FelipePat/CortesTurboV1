@@ -455,3 +455,43 @@ def test_finish_launcher_update_applies_valid_hash_to_canonical_target(tmp_path:
     cmd = popen_calls[0][0][0]
     assert str(target) == cmd[0]
     assert cmd[1:] == ["--no-ui"]
+
+def test_finish_launcher_update_rejects_missing_or_bad_hash_format(tmp_path: Path, monkeypatch) -> None:
+    _reset_launcher_logger()
+    install = tmp_path / "install"
+    data = tmp_path / "data"
+    for k, v in {
+        "CORTES_INSTALL_DIR": install,
+        "CORTES_DATA_DIR": data,
+        "CORTES_ENGINES_DIR": install / "engines",
+        "CORTES_MODELS_DIR": install / "models",
+        "CORTES_STATE_DIR": install / "state",
+        "CORTES_CACHE_DIR": install / "cache",
+        "CORTES_LOGS_DIR": install / "logs",
+    }.items():
+        monkeypatch.setenv(k, str(v))
+    paths = LauncherPaths.from_env()
+    paths.ensure()
+
+    source = tmp_path / "CortesTURBO.update.exe"
+    source.write_bytes(b"novo-binario")
+    target = paths.launcher_exe
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"original")
+
+    # hash ausente/curto/inválido
+    for bad in ("", "abc", "z" * 64, "g" * 64):
+        rc = finish_launcher_update(
+            0, target, [], expected_sha256=bad,
+            canonical_target=paths.launcher_exe, source_exe=source,
+        )
+        assert rc != 0
+        assert target.read_bytes() == b"original"
+
+    # source ausente
+    rc = finish_launcher_update(
+        0, target, [], expected_sha256=sha256_file(source),
+        canonical_target=paths.launcher_exe, source_exe=tmp_path / "missing.exe",
+    )
+    assert rc != 0
+    assert target.read_bytes() == b"original"

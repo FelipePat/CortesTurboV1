@@ -750,6 +750,15 @@
   const label = document.createElement('label'); label.htmlFor = 'prompt-text'; label.textContent = 'Prompt da thumbnail - selecione e copie';
   const text = document.createElement('textarea'); text.id = 'prompt-text'; text.readOnly = true; text.rows = 10;
   dialog.append(label, text, button('Fechar', () => dialog.close())); document.body.append(dialog);
+  const GEMINI_PROMPT_CONTRACT = {
+    sectionTitle: 'REGRAS DE TÍTULO',
+    sectionContext: 'REGRAS DE GANCHO E DESCRIÇÃO',
+    titleLength: '45 a 75 caracteres',
+    contextLength: '2 a 4 frases',
+    noInventedFacts: 'NÃO invente números, valores, nomes, fatos ou adjetivos que não apareçam no vídeo.',
+    contextFormat: 'Contexto: descrição do corte',
+  };
+
   function geminiPromptTemplate() {
     const url = ($('url') && $('url').value.trim()) || '{{URL_DO_VIDEO}}';
     return `Você é um editor especialista em cortes de alta retenção para YouTube e Shorts em português do Brasil.
@@ -766,18 +775,18 @@ QUANTIDADE E TIPOS
 - 8 a 12 SHORTS (9:16).
 - Para cada tema forte: 1 longo + no máximo 2 shorts (somente se forem momentos DIFERENTES do mesmo tema).
 
-REGRAS DE TÍTULO (MUITO IMPORTANTE)
+${GEMINI_PROMPT_CONTRACT.sectionTitle} (MUITO IMPORTANTE)
 - Escreva em português do Brasil impecável, com acentuação, cedilha e pontuação corretas.
-- Cada título deve ser específico, curioso e direto, com 45 a 75 caracteres (máximo 100).
+- Cada título deve ser específico, curioso e direto, com ${GEMINI_PROMPT_CONTRACT.titleLength} (máximo 100).
 - Use o conflito, a consequência ou a pergunta central do trecho; evite títulos genéricos como "Ótima reflexão" ou "Você precisa ver isso".
 - Pode despertar curiosidade e tensão, mas NUNCA prometa algo que o corte não entrega.
-- NÃO invente números, valores, nomes, fatos ou adjetivos que não apareçam no vídeo.
+- ${GEMINI_PROMPT_CONTRACT.noInventedFacts}
 - Não use aspas, emojis, CAIXA ALTA, numeração, ponto final, "corte", "clip" ou "parte 1/parte 2".
 - Não repita o mesmo título ou a mesma ideia entre cortes.
 
-REGRAS DE GANCHO E DESCRIÇÃO (CONTEXTO)
+${GEMINI_PROMPT_CONTRACT.sectionContext} (CONTEXTO)
 - Gancho: uma frase curta e impactante, de preferência com as palavras ditas no próprio trecho, que faça o espectador querer assistir.
-- Contexto: uma descrição pronta para publicação com 2 a 4 frases (até 350 caracteres), explicando o momento e por que ele prende atenção.
+- Contexto: uma descrição pronta para publicação com ${GEMINI_PROMPT_CONTRACT.contextLength} (até 350 caracteres), explicando o momento e por que ele prende atenção.
 - Escreva o contexto de forma natural, clara e concreta, sem inventar informação, sem emojis e sem repetir o título.
 - O contexto será usado como base da descrição do vídeo; capriche na qualidade do texto.
 
@@ -800,17 +809,17 @@ CORTES LONGOS
 L001 - Título objetivo do corte (sem numeração no título)
 Intervalo: MM:SS - MM:SS
 Gancho: frase curta com o gancho
-Contexto: descrição do corte em 2 a 4 frases
+${GEMINI_PROMPT_CONTRACT.contextFormat} em ${GEMINI_PROMPT_CONTRACT.contextLength}
 
 SHORTS
 
 S001 - Título objetivo do corte (sem numeração no título)
 Intervalo: MM:SS - MM:SS
 Gancho: frase curta com o gancho
-Contexto: descrição do corte em 2 a 4 frases`;
+${GEMINI_PROMPT_CONTRACT.contextFormat} em ${GEMINI_PROMPT_CONTRACT.contextLength}`;
   }
 
-  function setGeminiPrompt() {
+    function setGeminiPrompt() {
     $('gemini').value = geminiPromptTemplate();
   }
 

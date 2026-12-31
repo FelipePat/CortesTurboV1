@@ -30,12 +30,33 @@ Contexto: Um resumo curto do momento.
 
 def test_ask_gemini_prompt_has_title_and_description_rules() -> None:
     app_js = (Path(__file__).resolve().parents[1] / "frontend" / "app.js").read_text(encoding="utf-8")
-    start = app_js.index("function geminiPromptTemplate()")
-    end = app_js.index("function setGeminiPrompt()")
-    template = app_js[start:end]
-    assert "REGRAS DE TÍTULO" in template
-    assert "REGRAS DE GANCHO E DESCRIÇÃO" in template
-    assert "45 a 75 caracteres" in template
-    assert "2 a 4 frases" in template
-    assert "NÃO invente números" in template
-    assert "Contexto: descrição do corte" in template
+
+    # Fonte única: contrato estruturado (desacopla do texto/prosa do prompt).
+    start = app_js.index("const GEMINI_PROMPT_CONTRACT")
+    end = app_js.index("};", start) + 2
+    contract = app_js[start:end]
+
+    # Regras essenciais do contrato (título/descrição/contexto).
+    assert "sectionTitle" in contract
+    assert "REGRAS DE TÍTULO" in contract
+    assert "sectionContext" in contract
+    assert "REGRAS DE GANCHO E DESCRIÇÃO" in contract
+    assert "titleLength" in contract
+    assert "45 a 75 caracteres" in contract
+    assert "contextLength" in contract
+    assert "2 a 4 frases" in contract
+    assert "noInventedFacts" in contract
+    assert "NÃO invente números" in contract
+    assert "contextFormat" in contract
+    assert "Contexto: descrição do corte" in contract
+
+    # O template deve consumir o contrato (fonte única), não só declará-lo.
+    tpl_start = app_js.index("function geminiPromptTemplate()")
+    tpl_end = app_js.index("function setGeminiPrompt()")
+    template = app_js[tpl_start:tpl_end]
+    assert "GEMINI_PROMPT_CONTRACT.sectionTitle" in template
+    assert "GEMINI_PROMPT_CONTRACT.sectionContext" in template
+    assert "GEMINI_PROMPT_CONTRACT.titleLength" in template
+    assert "GEMINI_PROMPT_CONTRACT.contextLength" in template
+    assert "GEMINI_PROMPT_CONTRACT.noInventedFacts" in template
+    assert "GEMINI_PROMPT_CONTRACT.contextFormat" in template

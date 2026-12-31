@@ -296,3 +296,93 @@ def test_download_file_416_accepts_valid_part_with_strong_proof(serve_dir, tmp_p
         require_https=False,
     )
     assert result.read_bytes() == content
+
+def test_fetch_and_download_reject_non_https_and_unknown_host_by_default() -> None:
+    with pytest.raises(DownloadError):
+        fetch_text("http://github.com/file.txt")
+    with pytest.raises(DownloadError):
+        fetch_json("https://evil.example/update.json")
+    with pytest.raises(DownloadError):
+        download_file("http://github.com/file.bin", Path('x.bin'))
+
+
+def test_validate_update_url_allows_http_loopback_only() -> None:
+    # loopback http � exce��o expl�cita para testes locais/offline
+    assert validate_update_url("http://127.0.0.1:8000/update.json").startswith("http://127.0.0.1")
+    assert validate_update_url("http://localhost:8000/update.json").startswith("http://localhost")
+    # host permitido mas esquema http (n�o-loopback) deve falhar
+    with pytest.raises(DownloadError):
+        validate_update_url("http://github.com/FelipePat/CortesTURBO/releases/download/v1/update.json")
+
+
+def test_download_file_restarts_when_server_ignores_range(tmp_path: Path) -> None:
+    # Servidor que SEMPRE devolve 200 com corpo completo (ignora Range).
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    content = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 100
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):  # noqa: A003
+            return
+        def do_GET(self):  # noqa: N802
+            self.server.calls = getattr(self.server, 'calls', 0) + 1  # type: ignore[attr-defined]
+            self.server.last_range = self.headers.get('Range', '')  # type: ignore[attr-defined]
+            body = content
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Accept-Ranges', 'none')
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        dest = tmp_path / "dl" / "payload.bin"
+        dest.parent.mkdir(parents=True)
+        part = dest.with_name(dest.name + ".part")
+        part.write_bytes(content[:100])  # simula retomada parcial
+        result = download_file(
+            base + "/payload.bin",
+            dest,
+            expected_sha256=_sha(content),
+            expected_size=len(content),
+            retries=1,
+            allowed_hosts=LOCAL_HOSTS,
+            require_https=False,
+        )
+        assert result.read_bytes() == content
+        assert not part.exists()
+        assert httpd.last_range == 'bytes=100-'  # pediu range
+        # mas servidor ignorou e devolveu 200; c�digo deve ter reiniciado (mode wb)
+    finally:
+        httpd.shutdown(); httpd.server_close(); t.join(timeout=5)
+
+
+def test_download_file_416_removes_part_when_no_strong_proof(serve_dir, tmp_path: Path) -> None:
+    # 416 sem expected_sha256/size => sem prova forte, deve remover .part e falhar.
+    content = b"conteudo"
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "payload.bin").write_bytes(content)
+    base, _ = serve_dir(remote)
+
+    dest = tmp_path / "downloads" / "payload.bin"
+    dest.parent.mkdir(parents=True)
+    part = dest.with_name(dest.name + ".part")
+    part.write_bytes(b"antigo-maior-que-o-remoto")  # maior que o remoto -> Range gera 416
+
+    with pytest.raises(DownloadError) as exc:
+        download_file(
+            base + "/payload.bin",
+            dest,
+            # sem sha/size (sem prova forte)
+            retries=1,
+            allowed_hosts=LOCAL_HOSTS,
+            require_https=False,
+        )
+    assert '416' in str(exc.value) or 'validado' in str(exc.value).lower()
+    assert not dest.exists()
+    assert not part.exists()

@@ -127,14 +127,14 @@ Levar o CortesTURBO da v0.6.5 para a **v1.0.0** como uma ferramenta local de cor
 | T19 | [x] `thumbs` sem fallback silencioso para `0.0` quando falta início/fim; `batch` com paridade de perfis/overrides do `run` | P2-13, P2-21 | P |
 | T20 | [x] `runner.py`: remover blocos mortos/`__import__` dinâmico, unificar comando FFmpeg do fallback 2-pass, reduzir estado global | P2-17, P3-9 | M |
 | T21 | [x] Testes de parsing: `gemini_parser`/`normalize` (matriz de formatos e erros) e `timeparse` sem falso positivo de “a” | P3-3, P1-8 | P |
-| T22 | Testes de mídia: args de FFmpeg, ASS/escape/cache, framing/`speaker_crop`, thumbnails, BGM, probe | P1-8 | M |
-| T23 | Testes do pipeline: `run_job` dry-run/`skip`/`force`/`retry_failed`/cancel/resume com mídia mockada e manifest atômico | P1-8 | M |
-| T24 | Testes de CLI/saídas: `parse`/`run`/`resume`/`thumbs`/`enrich`/`batch` e `metadata`/`copy_pack`/`ai_enrich` (mocks) | P1-8 | P |
-| T25 | Testes do servidor: `Range`/206/416, traversal/limites/`open-path`/`delete-clip`, headers/CORS, persistência/reconciliação de job, `409` de fila | P1-3, P1-4, P1-8 | M |
-| T26 | Testes de launcher/updater/engines/fsutil/build: manifest, HTTPS/allowlist, `.part`/Range/416, limites, zip/tar seguros, `.ready`, `_find_file`, `finish-launcher-update`, `app.zip` determinístico | P1-8, P2-3, P2-4, P2-5, P2-6, P2-18 | M |
-| T27 | Extrair regras do prompt do Gemini para fonte única (teste de `app.js` deixa de acoplar ao texto) | P2-22 | P |
-| T28 | Testes E2E leves condicionais (FFmpeg sintético 6 s: short/long, smart crop fallback, BGM, thumbs, pula/`--force`) | P1-8 | M |
-| T29 | Testes pesados/online marcados (`heavy`/`online`, `CORTES_HEAVY_TESTS=1`): YouTube, Whisper real, tracking, Gemini, build, `.exe`, navegador — pulados por padrão | P1-8 | M |
+| T22 | [x] Testes de mídia: args de FFmpeg, ASS/escape/cache, framing/`speaker_crop`, thumbnails, BGM, probe | P1-8 | M |
+| T23 | [x] Testes do pipeline: `run_job` dry-run/`skip`/`force`/`retry_failed`/cancel/resume com mídia mockada e manifest atômico | P1-8 | M |
+| T24 | [x] Testes de CLI/saídas: `parse`/`run`/`resume`/`thumbs`/`enrich`/`batch` e `metadata`/`copy_pack`/`ai_enrich` (mocks) | P1-8 | P |
+| T25 | [x] Testes do servidor: `Range`/206/416, traversal/limites/`open-path`/`delete-clip`, headers/CORS, persistência/reconciliação de job, `409` de fila | P1-3, P1-4, P1-8 | M |
+| T26 | [x] Testes de launcher/updater/engines/fsutil/build: manifest, HTTPS/allowlist, `.part`/Range/416, limites, zip/tar seguros, `.ready`, `_find_file`, `finish-launcher-update`, `app.zip` determinístico | P1-8, P2-3, P2-4, P2-5, P2-6, P2-18 | M |
+| T27 | [x] Extrair regras do prompt do Gemini para fonte única (teste de `app.js` deixa de acoplar ao texto) | P2-22 | P |
+| T28 | [x] Testes E2E leves condicionais (FFmpeg sintético 6 s: short/long, smart crop fallback, BGM, thumbs, pula/`--force`) | P1-8 | M |
+| T29 | [x] Testes pesados/online marcados (`heavy`/`online`, `CORTES_HEAVY_TESTS=1`): YouTube, Whisper real, tracking, Gemini, build, `.exe`, navegador - pulados por padrão | P1-8 | M |
 
 ### Fase 2 — Segurança, updater, release e CI
 
